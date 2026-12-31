@@ -4,7 +4,7 @@
 
 1. **零侵入复用本机 ZCode**：不改动桌面端安装文件、不代理也不复制密钥。
 2. **主从彻底隔离**：默认不争抢主 ZCode `cli/db/db.sqlite` WAL 锁，不写入桌面端 `v2/tasks-index.sqlite`。
-3. **高内聚低耦合**：每层只承担单一职责，协议、策略、审计、锁、配置、CLI 完全解耦，无需真实模型即可完整单测与变异测试。
+3. **高内聚低耦合**：每层只承担单一职责，跨模块通用原语统一收口在 `src/shared/`，协议、策略、审计、锁、配置、运行编排与 CLI 解耦，无需真实模型即可完整单测与变异测试。
 4. **面向 Agent 调度**：结构化错误码与修复提示、可流式消费的 JSONL、可事后抽查的思维链与工具轨迹。
 
 ## 模块分层图
@@ -12,35 +12,94 @@
 ```mermaid
 flowchart TD
   CLI["bin/zcode-ligong.mjs -> src/cli.mjs"] --> Runner["src/runner.mjs"]
-  CLI --> TraceRead["src/trace.mjs (list/show/inspect)"]
+  CLI --> Jobs["src/jobs.mjs"]
+  CLI --> Cost["src/cost.mjs"]
+  CLI --> TraceRead["src/trace.mjs (list/show/search/stats/export)"]
+  CLI --> MCP["src/mcp.mjs"]
+  CLI --> ACP["src/acp.mjs"]
+  MCP --> Runner
+  ACP --> Runner
   Runner --> Config["src/config.mjs"]
   Runner --> Paths["src/paths.mjs"]
   Runner --> Policy["src/policy.mjs"]
   Runner --> Env["src/env.mjs"]
   Runner --> Lock["src/lock.mjs"]
+  Runner --> Runtime["src/runtime.mjs"]
+  Runner --> Worktree["src/worktree.mjs"]
+  Runner --> Attachments["src/attachments.mjs"]
+  Runner --> Cost
   Runner --> Protocol["src/protocol.mjs"]
   Runner --> TraceWrite["src/trace.mjs (TraceRecorder)"]
   Runner --> Format["src/format.mjs"]
   Protocol --> Policy
+  Protocol --> Native["src/native.mjs"]
+  TraceWrite --> Native
   Protocol --> Engine["ZCode app-server --stdio"]
+  Shared["src/shared/* (values / glob / usage / process / redact / jsonrpc-stdio)"]
+  Runner -.-> Shared
+  Policy -.-> Shared
+  Worktree -.-> Shared
+  Cost -.-> Shared
+  TraceWrite -.-> Shared
+  Protocol -.-> Shared
+  MCP -.-> Shared
+  ACP -.-> Shared
+  Jobs -.-> Shared
+  Lock -.-> Shared
+  Native -.-> Shared
 ```
 
 ## 模块职责
 
+### 入口与编排
+
 | 模块 | 职责 |
 | --- | --- |
 | `bin/zcode-ligong.mjs` | 可执行入口，仅委托给 `src/cli.mjs` 并设置退出码 |
+| `src/cli.mjs` | 参数解析、`--detach` 旗标安全剥离与子命令分发（`trace` 拆分为独立 handler） |
+| `src/runner.mjs` | 阶段化编排：`prepareRunContext` → `resolveBaselineCommit` → `executeTurnWithJsonRepair` → `runPostTurnChecks`（diff 审计、成本熔断、gate）→ 清理 |
+| `src/mcp.mjs` | 可选辅助 stdio MCP 服务（基于 `shared/jsonrpc-stdio.mjs`） |
+| `src/acp.mjs` | 可选辅助 stdio ACP v1 桥（基于 `shared/jsonrpc-stdio.mjs`，支持 `AbortController` 真取消） |
+
+### 领域模块
+
+| 模块 | 职责 |
+| --- | --- |
 | `src/constants.mjs` | 常量、环境变量名、默认目录解析 |
 | `src/paths.mjs` | 跨平台引擎/内置配置探测、脱敏 provider 摘要、模型规格解析 |
 | `src/config.mjs` | 多层配置合并（CLI > Env > Profile > config.json > 默认）与初始化 |
-| `src/env.mjs` | 子进程环境变量构造、隔离 DB 注入、残留 `ZCODE_BASE_URL` 剥离 |
-| `src/lock.mjs` | 原子 `wx` 文件锁、PID 存活检测、陈旧锁自动清理 |
-| `src/policy.mjs` | 项目配置 fail-closed 检查、mode 校验、工具白/黑名单与命令正则拦截 |
-| `src/protocol.mjs` | NDJSON RPC 客户端、反向请求应答、流式思维链/文本/工具事件提取、超时控制 |
-| `src/trace.mjs` | 脱敏 JSONL 审计落盘、列表、前缀查找、思维链与工具调用聚合 |
+| `src/env.mjs` | 子进程环境变量构造、隔离 DB 注入、代理透传、残留 `ZCODE_BASE_URL` 剥离 |
+| `src/lock.mjs` | 原子 `wx` 文件锁、PID 存活检测、陈旧锁安全回收 |
+| `src/policy.mjs` | 项目配置 fail-closed 检查、mode 校验、工具/路径白黑名单与命令正则拦截 |
+| `src/runtime.mjs` | ZCode Node.js 运行时兼容性探测、系统代理与 TLS CA 检查 |
+| `src/worktree.mjs` | 托管 git worktree 创建、diff 越界审计、gate 命令执行与清理 |
+| `src/attachments.mjs` | 附件路径、MIME 类型与大小校验 |
+| `src/cost.mjs` | 离线价格表校验、运行成本估算与 OTLP JSON 导出 |
+| `src/jobs.mjs` | `--detach` 后台任务管理、日志尾部安全读取与进程树终止 |
+| `src/protocol.mjs` | NDJSON RPC 客户端、反向请求应答、`AbortSignal` 取消、流式事件提取与超时控制 |
+| `src/trace.mjs` | 脱敏 JSONL 审计落盘、检索与统计，以及基于体积阈值的 Rust `zcl-core` 自动分流 |
+| `src/native.mjs` | 可选 Rust 辅助二进制 `zcl-core` 探测与最小化环境变量调用封装 |
 | `src/format.mjs` | `text` / `json` / `jsonl` 输出器与结构化错误提示 |
-| `src/runner.mjs` | 端到端生命周期编排：前置检查 → 加锁 → 启动 → 订阅 → 执行 → 审计 → 清理 |
-| `src/cli.mjs` | 参数解析与子命令分发 |
+
+### 共享原语 (`src/shared/`)
+
+| 模块 | 职责 |
+| --- | --- |
+| `src/shared/values.mjs` | `isPlainObject`、`isExistingFile`、`createCodedError`、`SUCCEEDED_STATUSES`、`VALID_GROUP_BY`、`classifyExecutionStatus` |
+| `src/shared/glob.mjs` | 统一路径归一化与 glob 编译匹配 |
+| `src/shared/usage.mjs` | 统一 Token 计数提取、计费拆解与多回合用量合并 |
+| `src/shared/process.mjs` | 统一 `isPidAlive`、`sleepSync` 与跨平台进程树终止 |
+| `src/shared/redact.mjs` | 统一敏感信息与凭据正则脱敏 |
+| `src/shared/jsonrpc-stdio.mjs` | 通用 stdio JSON-RPC 2.0 传输层（行解析、串行队列、错误处理、预解析钩子） |
+
+### 可选 Rust 辅助组件 (`crates/zcl-core/`)
+
+| 模块 | 职责 |
+| --- | --- |
+| `src/main.rs` | `version` / `supervise` / `trace` 子命令入口 |
+| `src/supervise.rs` | Windows Job Object 与 POSIX 进程组监管 |
+| `src/trace.rs` | 大语料（默认 ≥8 MB）并行流式轨迹扫描与统计（状态分类与 JS 对齐） |
+| `src/redact.rs` | 对应 JS `shared/redact.mjs` 的批量脱敏实现 |
 
 ## 与主 ZCode 的隔离边界
 
@@ -57,6 +116,6 @@ flowchart TD
 ## 静态分析与测试体系
 
 - **静态分析 (`scripts/lint.mjs` + `eslint.config.mjs`)**：零依赖检查语法、`eval`/`new Function`/`var`/shell 拼接、硬编码用户路径、疑似密钥、代码注释政策与 LF 行尾。
-- **单元测试与集成测试 (`test/core.test.mjs` + `test/mock-app-server.mjs`)**：完全离线验证协议交互、权限裁决、隔离环境变量、死锁清理、脱敏与 CLI 行为。
-- **变异测试 (`scripts/mutate.mjs`)**：在临时副本目录中对核心模块注入语义变异体并运行测试套件，度量真实杀伤率，杜绝“有覆盖无断言”的伪测试。
-- **CI (`.github/workflows/ci.yml`)**：在 Ubuntu 与 Windows、Node 20 与 22 矩阵下自动执行 `lint`、`test` 与 `mutate`。
+- **单元测试与集成测试 (`test/*.test.mjs` + `test/mock-app-server.mjs`)**：完全离线验证协议交互、取消语义、权限裁决、隔离环境变量、死锁清理、脱敏、工作树审计、后台任务、成本导出、MCP/ACP 桥与 CLI 行为。
+- **变异测试 (`scripts/mutate.mjs`)**：在临时副本目录中对核心模块与共享原语注入语义变异体并运行测试套件，度量真实杀伤率。
+- **CI (`.github/workflows/ci.yml`)**：在 Ubuntu、macOS 与 Windows、Node 18/20/22 矩阵下自动执行 `lint`、`test`（含 Rust 与纯 JS 回退）与 `mutate`。

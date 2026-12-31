@@ -102,7 +102,7 @@ zcode-ligong models
 ```
 
 ```text
-zcode-ligong 0.1.0 (node v20.x, win32)
+zcode-ligong 1.0.1 (node v20.x, win32)
 [OK] engine: C:\...\ZCode\resources\glm\zcode.cjs
 [OK] builtin-config: C:\...\ZCode\resources\config\provider\zcode-builtin.json
 [OK] provider-config: C:\...\.zcode\v2\provider_config.json
