@@ -128,7 +128,8 @@ Every run writes a secret-redacted JSONL trace to `~/.zcode-ligong/traces/<sessi
 ```bash
 zcode-ligong trace list
 zcode-ligong trace search --denied --tool Bash --since 24h --limit 20
-zcode-ligong trace stats --since 7d --group-by model
+zcode-ligong trace stats --since 7d --group-by model --pricing ./pricing.json
+zcode-ligong trace export --format otel --since 24h --out traces-otel.json
 zcode-ligong inspect <sessionId>
 zcode-ligong trace show <sessionId> --thinking-only
 zcode-ligong trace show <sessionId> --tools-only --json
@@ -160,11 +161,14 @@ See more presets in [profiles/examples.json](profiles/examples.json).
 
 ---
 
-## Agent Integrations, Prebuilt Binaries & MCP Note
+## Background Jobs, Cost Export, Attachments & Protocol Bridges
 
+- **Background jobs & delivery**: Run detached with `--detach` and manage via `zcode-ligong jobs list / status / logs / cancel`. Pass `--delivery auto|startNow|queue|guide` when supported by ZCode.
+- **Attachments & session methods**: Validate and attach image/PDF/text metadata via `--attach <file>`. Protocol client supports `session/fork` and `session/compact`.
+- **Offline cost & OTLP export**: No fabricated model prices are bundled; unpriced models report `unpriced` (`null`). Supply `--pricing <file>` for USD estimates and optional `--max-cost-usd` circuit breaking, or run `trace export --format otel` to emit OTLP JSON.
 - **Agent Integration Pack (Recommended)**: See [integrations/README.md](integrations/README.md) for the ready-to-use [SKILL.md](integrations/zcode-ligong/SKILL.md) and workflow templates (`auto-review.md`, `parallel-explore.md`).
 - **Prebuilt `zcl-core` (Optional — not required to get started)**: Install the CLI via `git clone` + `npm link`. Tagged GitHub Releases only contain the optional Rust helper binaries (Windows / Linux / macOS with `SHA256SUMS.txt`) for users who want native process-tree cleanup on Windows or parallel trace search without installing Rust locally. Set an absolute `ZCODE_LIGONG_NATIVE_BIN` path to enable it.
-- **Note on `zcode-ligong mcp` (NOT recommended)**: A minimal stdio MCP adapter (`zcl mcp`) is included strictly as **auxiliary support for special clients** that cannot execute CLI commands directly. Prefer direct CLI + JSONL + `SKILL.md`.
+- **Note on `zcode-ligong mcp` and `zcode-ligong acp` (auxiliary only, NOT recommended)**: Both stdio bridges exist strictly for clients that require MCP or ACP v1 (such as `acpx`). For standard agent integrations, invoke `zcode-ligong` directly via CLI + JSONL + `SKILL.md`.
 
 ## Documentation & Quality Checks
 

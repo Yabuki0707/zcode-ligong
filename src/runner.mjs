@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { prepareAttachments } from "./attachments.mjs";
 import { resolveEffectiveConfig } from "./config.mjs";
+import { estimateRunCost, loadPricingTable } from "./cost.mjs";
 import { buildEngineEnv } from "./env.mjs";
 import { createOutputWriter, formatErrorHint } from "./format.mjs";
 import { acquireLock } from "./lock.mjs";
@@ -25,7 +27,7 @@ import {
   runGateCommand,
 } from "./worktree.mjs";
 
-const CIRCUIT_BREAKER_CODES = new Set(["MAX_TOOL_CALLS_EXCEEDED", "MAX_TOKENS_EXCEEDED"]);
+const CIRCUIT_BREAKER_CODES = new Set(["MAX_TOOL_CALLS_EXCEEDED", "MAX_TOKENS_EXCEEDED", "MAX_COST_EXCEEDED"]);
 const JSON_REPAIR_PROMPT = "Return ONLY valid JSON with no markdown prose or extra text. Fix the previous response.";
 
 function extractUsageTokens(usage) {
@@ -178,9 +180,15 @@ export async function runPrompt({
   });
 
   let ctx;
+  let attachments = [];
+  let pricingTable = {};
   try {
     ctx = resolveRuntimeContext({ cli, env });
     if (resume) assertSafeSessionId(resume);
+    if (Array.isArray(cli.attach) && cli.attach.length > 0) {
+      attachments = prepareAttachments(cli.attach, { baseDir: resolvedCwd });
+    }
+    pricingTable = loadPricingTable(ctx.cfg.pricingFile, ctx.cfg.pricing);
   } catch (err) {
     return emitPrecheckFailure(
       fallbackWriter,
@@ -393,6 +401,8 @@ export async function runPrompt({
       timeoutMs: Math.max(1, deadline - Date.now()),
       maxToolCalls: ctx.cfg.maxToolCalls,
       maxTokens: ctx.cfg.maxTokens,
+      attachments,
+      delivery: ctx.cfg.delivery || undefined,
     });
 
     const emitTurnFailure = (failedTurn, extra = {}) => {
@@ -569,6 +579,30 @@ export async function runPrompt({
       }
     }
 
+    const modelString = formatModelString(turn.modelSelection || ctx.modelSelection);
+    const cost = estimateRunCost(turn.usage, modelString, pricingTable);
+    if (ctx.cfg.maxCostUsd !== null && cost.pricingStatus === "priced" && cost.costUsd > ctx.cfg.maxCostUsd) {
+      preserveBranch = true;
+      preserveWorktree = Boolean(ctx.cfg.keepWorktree);
+      return emitTurnFailure(
+        {
+          ...turn,
+          ok: false,
+          error: {
+            code: "MAX_COST_EXCEEDED",
+            message: `Estimated cost $${cost.costUsd} exceeded limit $${ctx.cfg.maxCostUsd}.`,
+          },
+        },
+        {
+          cost,
+          ...(diffAudit ? { diffAudit } : {}),
+          ...(gate ? { gate } : {}),
+          ...(worktreeInfo ? { worktree: { path: worktreeInfo.worktreePath, branch: worktreeInfo.branchName, baseCommit: worktreeInfo.baseCommit } } : {}),
+          ...(expectJson ? { jsonValidated, jsonRepaired } : {}),
+        }
+      );
+    }
+
     const durationMs = Date.now() - startedAt;
 
     const endEv = redactSecrets({
@@ -576,7 +610,7 @@ export async function runPrompt({
       sessionId,
       slot: ctx.cfg.slot || null,
       mode: ctx.mode,
-      model: formatModelString(turn.modelSelection || ctx.modelSelection),
+      model: modelString,
       isolatedDb: !ctx.cfg.shareDb,
       stopReason: turn.stopReason || "success",
       response: turn.response || "",
@@ -584,6 +618,7 @@ export async function runPrompt({
       toolCalls: toolTracker.list,
       permissionDecisions,
       usage: turn.usage || null,
+      cost,
       durationMs,
       traceFile: recorder.filePath,
       ...(worktreeInfo ? { worktree: { path: worktreeInfo.worktreePath, branch: worktreeInfo.branchName, baseCommit: worktreeInfo.baseCommit } } : {}),

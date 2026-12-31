@@ -149,7 +149,8 @@ zcode-ligong -p "修复 parser.ts 的空指针" \
 ```bash
 zcode-ligong trace list
 zcode-ligong trace search --denied --tool Bash --since 24h --limit 20
-zcode-ligong trace stats --since 7d --group-by model
+zcode-ligong trace stats --since 7d --group-by model --pricing ./pricing.json
+zcode-ligong trace export --format otel --since 24h --out traces-otel.json
 zcode-ligong inspect <sessionId>
 zcode-ligong trace show <sessionId> --thinking-only
 zcode-ligong trace show <sessionId> --tools-only --json
@@ -202,7 +203,7 @@ zcode-ligong trace show <sessionId> --tools-only --json
 | `0` | 回合成功完成 |
 | `1` | 运行时错误、模型报错、超时、`INVALID_JSON_OUTPUT` 或参数错误 |
 | `2` | 前置安全拦截（缺引擎/配置、或项目配置 fail-closed 拒跑） |
-| `3` | 硬护栏熔断（超过 `--max-tool-calls` 或 `--max-tokens`） |
+| `3` | 硬护栏熔断（超过 `--max-tool-calls`、`--max-tokens` 或 `--max-cost-usd`） |
 
 </details>
 
@@ -220,11 +221,14 @@ npm run check    # 一键全跑
 
 ---
 
-## Agent 集成包、预编译核心与 MCP 说明
+## 后台任务、附件与协议适配说明
 
+- **后台任务与队列**：支持 `--detach` 后台运行，配合 `zcode-ligong jobs list / status / logs / cancel` 查询与终止；支持 `--delivery auto|startNow|queue|guide` 控制回合投递方式。
+- **附件与会话协议**：支持 `--attach <file>` 校验并附加图片/PDF/文本文件元数据；协议层已封装 `session/fork` 与 `session/compact`（需目标 ZCode 版本支持）。
+- **离线成本与 OTLP 导出**：不内置虚构模型价格，未配置价格表时诚实标记 `unpriced`；传入 `--pricing <file>` 后可估算成本、配合 `--max-cost-usd` 熔断，或通过 `trace export --format otel` 导出 OTLP JSON。
 - **Agent 集成包（推荐）**：见 [integrations/README.md](integrations/README.md)，包含即插即用的 [SKILL.md](integrations/zcode-ligong/SKILL.md) 与多代理工作流模板（`auto-review.md`、`parallel-explore.md`）。
 - **预编译 `zcl-core` 二进制（可选，不下载也能正常使用）**：主程序推荐直接通过 `git clone` + `npm link` 安装。GitHub Releases 仅包含可选的 Rust 辅助二进制（Windows / Linux / macOS 及 `SHA256SUMS.txt`），适合不想本地安装 Rust 工具链、且需要 Windows 进程树清理或大量历史 trace 并行检索的场景；下载后设置绝对路径 `ZCODE_LIGONG_NATIVE_BIN` 即可启用。
-- **关于 `zcode-ligong mcp`（非推荐做法）**：项目提供了极简 stdio MCP 适配（`zcl mcp`），但**不推荐作为默认接入方式**——它只是为无法直接调用 CLI 的特殊客户端准备的辅助支持。常规 Agent 接入请直接使用 CLI + JSONL + `SKILL.md`。
+- **关于 `zcode-ligong mcp` 与 `zcode-ligong acp`（均为辅助支持，不推荐替代 CLI）**：两者仅用于必须接入 MCP 或 ACP v1（如 `acpx`）的客户端。常规 Agent 接入请直接使用 CLI + JSONL + `SKILL.md`。
 
 ## 延伸文档
 

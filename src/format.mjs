@@ -62,5 +62,11 @@ export function formatErrorHint(error) {
   if (error?.code === "GATE_FAILED") {
     return "The post-run --gate command failed. Inspect gate.stdoutTail / gate.stderrTail.";
   }
+  if (error?.code === "MAX_COST_EXCEEDED") {
+    return "Raise --max-cost-usd or switch to a lower-cost model.";
+  }
+  if (error?.code === "UNSUPPORTED_ATTACHMENT_TYPE") {
+    return "Supported attachment types: .png, .jpg, .jpeg, .webp, .gif, .pdf, .txt, .md, .json, .csv, .log.";
+  }
   return null;
 }

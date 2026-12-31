@@ -142,7 +142,8 @@ flowchart LR
 
 - **Paquete de integración (recomendado)**: consulta [integrations/README.md](integrations/README.md) con [SKILL.md](integrations/zcode-ligong/SKILL.md) y plantillas de flujo de trabajo.
 - **Binarios precompilados `zcl-core` (opcional, no obligatorio)**: la instalación principal recomendada es `git clone` + `npm link`. GitHub Releases solo incluye el binario auxiliar opcional en Rust (Windows / Linux / macOS y `SHA256SUMS.txt`), útil si quieres limpieza nativa de árboles de procesos en Windows o búsqueda paralela de trazas sin instalar Rust; configúralo con la ruta absoluta en `ZCODE_LIGONG_NATIVE_BIN`.
-- **Nota sobre `zcode-ligong mcp` (NO recomendado)**: el servidor stdio MCP mínimo (`zcl mcp`) es únicamente **soporte auxiliar para clientes especiales** que no pueden ejecutar CLI directamente. Se recomienda CLI + JSONL + `SKILL.md`.
+- **Nota sobre `zcode-ligong mcp` y `zcode-ligong acp` (NO recomendados, solo apoyo auxiliar)**: ambos adaptadores stdio existen únicamente para clientes que requieren MCP o ACP v1 (como `acpx`). Se recomienda invocar CLI + JSONL + `SKILL.md` directamente.
+- **Novedades en v1.0.0**: `git worktree` gestionado / `--gate` / auditoría `diff`, diagnóstico de Node 22.16+/24 (`ZCODE_NODE`), suite `bench/` de 12 tareas, tabla de precios offline y exportación OTLP JSON, trabajos en segundo plano (`--detach` / `jobs`) y validación de adjuntos (`--attach`).
 
 ## Documentación y calidad
 

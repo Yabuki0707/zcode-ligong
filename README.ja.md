@@ -142,7 +142,8 @@ flowchart LR
 
 - **Agent 連携パック（推奨）**: [integrations/README.md](integrations/README.md) に [SKILL.md](integrations/zcode-ligong/SKILL.md) とワークフローテンプレートを収録しています。
 - **ビルド済み `zcl-core`（任意・ダウンロード不要でも動作）**: 本体の導入は `git clone` + `npm link` を推奨します。GitHub Releases には任意の Rust 補助バイナリ（Windows / Linux / macOS および `SHA256SUMS.txt`）のみが含まれており、Rust を入れずに Windows のプロセスツリー終了や大量トレースの並列検索を使いたい場合のみダウンロードし、`ZCODE_LIGONG_NATIVE_BIN` に絶対パスを指定してください。
-- **`zcode-ligong mcp` について（非推奨）**: 最小構成の stdio MCP アダプタ（`zcl mcp`）は、CLI を直接実行できない特殊なクライアント向けの**補助サポートのみ**です。通常は CLI + JSONL + `SKILL.md` の直接呼び出しを推奨します。
+- **`zcode-ligong mcp` / `zcode-ligong acp` について（非推奨・補助用途のみ）**: 最小構成の stdio MCP アダプタ（`zcl mcp`）と ACP v1 ブリッジ（`zcl acp`）は、CLI を直接実行できないクライアント向けの補助サポートのみです。通常は CLI + JSONL + `SKILL.md` の直接呼び出しを推奨します。
+- **v1.0.0 主な追加機能**: 隔離 `git worktree` / `--gate` / `diff` 越境監査、Node 22.16+/24 診断（`ZCODE_NODE`）、12 問の `bench/` 評価スイート、オフライン料金表と OTLP JSON エクスポート、`--detach` / `jobs` 管理、`--attach` 添付ファイル検証。
 
 ## ドキュメント & 品質チェック
 

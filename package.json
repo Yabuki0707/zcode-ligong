@@ -1,6 +1,6 @@
 {
   "name": "zcode-ligong",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Headless agent-oriented CLI wrapper for ZCode with isolated sessions, thinking & tool-call auditing, permission guards, and pi-compatible JSONL output.",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
@@ -12,7 +12,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test test/core.test.mjs test/guardrails.test.mjs test/trace-analytics.test.mjs test/mcp.test.mjs test/runtime.test.mjs test/worktree.test.mjs test/bench.test.mjs",
+    "test": "node --test test/core.test.mjs test/guardrails.test.mjs test/trace-analytics.test.mjs test/mcp.test.mjs test/runtime.test.mjs test/worktree.test.mjs test/bench.test.mjs test/cost.test.mjs test/jobs.test.mjs test/acp.test.mjs test/attachments.test.mjs",
     "lint": "node ./scripts/lint.mjs",
     "lint:oxlint": "oxlint --config .oxlintrc.json bin src scripts test",
     "lint:rust": "cargo fmt --manifest-path crates/zcl-core/Cargo.toml --check && cargo clippy --manifest-path crates/zcl-core/Cargo.toml --all-targets -- -D warnings",

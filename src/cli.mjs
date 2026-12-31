@@ -1,7 +1,12 @@
 import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { startAcpServer } from "./acp.mjs";
 import { APP_NAME, APP_VERSION, VALID_OUTPUTS, VALID_REASONING_LEVELS } from "./constants.mjs";
 import { resolveEffectiveConfig, writeDefaultConfig } from "./config.mjs";
+import { enrichStatsWithCost, exportTracesToOtel, loadPricingTable } from "./cost.mjs";
 import { detectStaleBaseUrl } from "./env.mjs";
+import { cancelJob, getJobStatus, listJobs, readJobLogs, startDetachedJob } from "./jobs.mjs";
 import { getNativeBackendInfo } from "./native.mjs";
 import { startMcpServer } from "./mcp.mjs";
 import { formatModelString } from "./paths.mjs";
@@ -18,7 +23,8 @@ import {
 
 const MAX_TIMEOUT_SEC = 2147483;
 const MAX_STDIN_BYTES = 10 * 1024 * 1024;
-const KNOWN_COMMANDS = new Set(["run", "doctor", "models", "config", "trace", "sessions", "inspect", "mcp"]);
+const KNOWN_COMMANDS = new Set(["run", "doctor", "models", "config", "trace", "sessions", "inspect", "jobs", "mcp", "acp"]);
+const CLI_BIN_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "zcode-ligong.mjs");
 const VALID_GROUP_BY = new Set(["model", "profile", "mode"]);
 const DURATION_UNITS_MS = {
   ms: 1,
@@ -51,13 +57,16 @@ Usage:
   ${APP_NAME} trace list [--json]
   ${APP_NAME} trace show <sessionId> [--thinking-only] [--tools-only] [--json]
   ${APP_NAME} trace search [--denied] [--tool <name>] [--model <substr>] [--status <status>] [--query <substr>] [--since <dur>] [--limit <n>] [--json]
-  ${APP_NAME} trace stats [--since <dur>] [--group-by <model|profile|mode>] [--json]
+  ${APP_NAME} trace stats [--since <dur>] [--group-by <model|profile|mode>] [--pricing <file>] [--json]
+  ${APP_NAME} trace export --format otel [--since <dur>] [--limit <n>] [--pricing <file>] [--out <file>]
+  ${APP_NAME} jobs <list|status|logs|cancel> [jobId] [--tail <bytes>] [--json]
   ${APP_NAME} inspect <sessionId> [--json]
   ${APP_NAME} sessions list [--json]
   ${APP_NAME} config <init|show|path> [--force]
   ${APP_NAME} models [--json]
   ${APP_NAME} doctor [--json]
   ${APP_NAME} mcp             [Auxiliary / NOT recommended] Stdio MCP server for special clients
+  ${APP_NAME} acp             [Auxiliary / NOT recommended] Minimal stdio ACP v1 bridge (e.g. acpx)
 
 Run options:
   -p, --prompt <text|->       Prompt text, or "-" to read from stdin
@@ -86,6 +95,11 @@ Run options:
       --keep-branch           Keep managed zcl/* git branch after run
       --node <path>           Explicit Node.js binary for ZCode engine (ZCODE_NODE)
       --extra-ca-certs <path> Explicit CA certificate file (NODE_EXTRA_CA_CERTS)
+      --attach <file>         Attach image/PDF/text file (repeatable)
+      --delivery <mode>       auto | startNow | queue | guide
+      --pricing <file>        Offline JSON pricing table for cost estimation
+      --max-cost-usd <n>      Circuit breaker: max estimated USD cost (exit code 3)
+      --detach                Run in background and print job metadata
       --timeout <seconds>     Turn timeout in seconds (default: 300, max: ${MAX_TIMEOUT_SEC})
       --engine <path>         Custom ZCode CLI bundle path (.cjs)
       --builtin-config <path> Custom zcode-builtin.json path
@@ -96,10 +110,10 @@ Run options:
   -h, --help                  Show help
   -v, --version               Show version
 
-Note on MCP:
-  "${APP_NAME} mcp" is auxiliary support only (NOT recommended). Prefer invoking
-  "${APP_NAME}" directly via CLI + JSONL + integrations/zcode-ligong/SKILL.md.
-  Use "mcp" only for special clients that cannot run CLI commands directly.
+Note on MCP & ACP:
+  "${APP_NAME} mcp" and "${APP_NAME} acp" are auxiliary bridges only (NOT recommended).
+  Prefer invoking "${APP_NAME}" directly via CLI + JSONL + integrations/zcode-ligong/SKILL.md.
+  Use "mcp" or "acp" only for clients that require those protocols directly.
 `;
 
 const FLAG_SPECS = {
@@ -119,6 +133,7 @@ const FLAG_SPECS = {
   "--worktree": { key: "worktree", kind: "bool", value: true },
   "--keep-worktree": { key: "keepWorktree", kind: "bool", value: true },
   "--keep-branch": { key: "keepBranch", kind: "bool", value: true },
+  "--detach": { key: "detach", kind: "bool", value: true },
   "--denied": { key: "denied", kind: "bool", value: true },
   "-p": { key: "prompt", kind: "string" },
   "--prompt": { key: "prompt", kind: "string" },
@@ -142,6 +157,13 @@ const FLAG_SPECS = {
   "--gate-timeout": { key: "gateTimeout", kind: "number" },
   "--node": { key: "nodeBin", kind: "string" },
   "--extra-ca-certs": { key: "extraCaCerts", kind: "string" },
+  "--attach": { key: "attach", kind: "list" },
+  "--delivery": { key: "delivery", kind: "string" },
+  "--pricing": { key: "pricing", kind: "string" },
+  "--max-cost-usd": { key: "maxCostUsd", kind: "number" },
+  "--format": { key: "format", kind: "string" },
+  "--out": { key: "out", kind: "string" },
+  "--tail": { key: "tail", kind: "number" },
   "--timeout": { key: "timeout", kind: "number" },
   "--engine": { key: "engine", kind: "string" },
   "--builtin-config": { key: "builtinConfig", kind: "string" },
@@ -500,7 +522,7 @@ function handleTraceOrSessions(cmd, sub, arg, opts) {
     if (opts.groupBy && !VALID_GROUP_BY.has(opts.groupBy)) {
       throw new Error(`Invalid --group-by value "${opts.groupBy}". Allowed: model, profile, mode.`);
     }
-    const stats = computeTraceStats(
+    const rawStats = computeTraceStats(
       tracesDir,
       {
         sinceMs,
@@ -508,14 +530,21 @@ function handleTraceOrSessions(cmd, sub, arg, opts) {
       },
       process.env
     );
+    const pricingTable = loadPricingTable(opts.pricing || cfg.pricingFile, cfg.pricing);
+    const stats = enrichStatsWithCost(rawStats, pricingTable);
     if (opts.json) {
       process.stdout.write(JSON.stringify(stats, null, 2) + "\n");
       return 0;
     }
     const hitPct = `${Math.round((stats.cacheHitRate || 0) * 1000) / 10}%`;
+    const costLabel =
+      stats.totalCostUsd !== null && stats.totalCostUsd !== undefined
+        ? `$${stats.totalCostUsd} (priced=${stats.pricedRuns}, unpriced=${stats.unpricedRuns})`
+        : `n/a (unpriced=${stats.unpricedRuns})`;
     const lines = [
       `Runs:       ${stats.totalRuns} (succeeded=${stats.succeeded}, failed=${stats.failed}, incomplete=${stats.incomplete})`,
       `Tokens:     in=${stats.totalInputTokens} out=${stats.totalOutputTokens} cacheRead=${stats.totalCacheReadTokens} (hit=${hitPct})`,
+      `Cost:       ${costLabel}`,
       `AvgDur:     ${Math.round(stats.avgDurationMs || 0)}ms`,
       `ToolCalls:  ${stats.totalToolCalls} (denied=${stats.totalDenied})`,
     ];
@@ -532,11 +561,85 @@ function handleTraceOrSessions(cmd, sub, arg, opts) {
     return 0;
   }
 
+  if (action === "export" && cmd === "trace") {
+    const fmt = String(opts.format || "otel").toLowerCase();
+    if (fmt !== "otel") {
+      throw new Error(`Unsupported trace export format "${fmt}". Allowed: otel.`);
+    }
+    const sinceMs = opts.since ? Date.now() - parseDurationMs(opts.since) : undefined;
+    const items = searchTraces(tracesDir, { sinceMs, limit: opts.limit }, process.env);
+    const summaries = items.map((it) => summarizeTraceFromFile(it.file, process.env));
+    const pricingTable = loadPricingTable(opts.pricing || cfg.pricingFile, cfg.pricing);
+    const payload = exportTracesToOtel(summaries, {
+      serviceName: APP_NAME,
+      serviceVersion: APP_VERSION,
+      pricingTable,
+    });
+    const text = JSON.stringify(payload, null, 2) + "\n";
+    if (opts.out) {
+      fs.writeFileSync(path.resolve(opts.out), text, "utf8");
+      process.stdout.write(`Exported ${summaries.length} trace(s) to ${path.resolve(opts.out)}\n`);
+    } else {
+      process.stdout.write(text);
+    }
+    return 0;
+  }
+
   throw new Error(
     cmd === "trace"
-      ? `Unknown trace subcommand: ${action}. Use list | show | search | stats.`
+      ? `Unknown trace subcommand: ${action}. Use list | show | search | stats | export.`
       : `Unknown ${cmd} subcommand: ${action}. Use list | show.`
   );
+}
+
+function handleJobs(sub, target, opts) {
+  const cfg = resolveEffectiveConfig({ cli: { config: opts.config } });
+  const rootDir = cfg.ligongPaths.root;
+  const action = sub || "list";
+
+  if (action === "list") {
+    const items = listJobs(rootDir);
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(items, null, 2) + "\n");
+      return 0;
+    }
+    if (items.length === 0) {
+      process.stdout.write("No background jobs recorded.\n");
+      return 0;
+    }
+    for (const j of items) {
+      process.stdout.write(`${j.jobId}  ${String(j.status).padEnd(10)}  pid=${j.pid}  slot=${j.slot || "-"}  ${j.startedAt}\n`);
+    }
+    return 0;
+  }
+
+  if (!target) throw new Error(`Missing <jobId> for "jobs ${action}".`);
+  if (action === "status") {
+    const job = getJobStatus(rootDir, target);
+    process.stdout.write(
+      opts.json
+        ? JSON.stringify(job, null, 2) + "\n"
+        : `${job.jobId}  status=${job.status}  pid=${job.pid}  log=${job.logFile}\n`
+    );
+    return 0;
+  }
+  if (action === "logs") {
+    const tailBytes = opts.tail !== undefined ? opts.tail : 16384;
+    const text = readJobLogs(rootDir, target, { tailBytes });
+    process.stdout.write(text);
+    if (text && !text.endsWith("\n")) process.stdout.write("\n");
+    return 0;
+  }
+  if (action === "cancel") {
+    const job = cancelJob(rootDir, target);
+    process.stdout.write(
+      opts.json
+        ? JSON.stringify(job, null, 2) + "\n"
+        : `Cancelled job ${job.jobId} (status=${job.status})\n`
+    );
+    return 0;
+  }
+  throw new Error(`Unknown jobs subcommand: ${action}. Use list | status | logs | cancel.`);
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -581,8 +684,35 @@ export async function main(argv = process.argv.slice(2)) {
       await startMcpServer();
       return 0;
     }
+    if (cmd === "acp") {
+      await startAcpServer();
+      return 0;
+    }
+    if (cmd === "jobs") {
+      return handleJobs(positionals[1], positionals[2], opts);
+    }
     if (cmd === "trace" || cmd === "sessions" || cmd === "inspect") {
       return handleTraceOrSessions(cmd, positionals[1], positionals[2], opts);
+    }
+
+    if (opts.detach) {
+      const cfg = resolveEffectiveConfig({ cli: opts });
+      const childArgs = argv.filter((a) => a !== "--detach");
+      const job = startDetachedJob({
+        rootDir: cfg.ligongPaths.root,
+        binPath: CLI_BIN_PATH,
+        args: childArgs,
+        cwd: opts.cwd || process.cwd(),
+        env: process.env,
+        slot: cfg.slot || null,
+        meta: { mode: cfg.mode, profile: cfg.profileName || null },
+      });
+      if (opts.json || opts.output === "json") {
+        process.stdout.write(JSON.stringify(job, null, 2) + "\n");
+      } else {
+        process.stdout.write(`Started job ${job.jobId} (pid=${job.pid}, log=${job.logFile})\n`);
+      }
+      return 0;
     }
 
     let prompt = opts.prompt;

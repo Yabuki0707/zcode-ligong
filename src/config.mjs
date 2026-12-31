@@ -23,6 +23,10 @@ export const DEFAULT_CONFIG = {
   keepBranch: false,
   nodeBin: null,
   extraCaCerts: null,
+  pricingFile: null,
+  pricing: {},
+  maxCostUsd: null,
+  delivery: null,
   shareDb: false,
   lock: true,
   trustProjectConfig: false,
@@ -114,6 +118,16 @@ function validateConfigObject(obj, sourceLabel) {
   }
   if (obj.gateTimeoutSec !== undefined && (typeof obj.gateTimeoutSec !== "number" || !Number.isFinite(obj.gateTimeoutSec) || obj.gateTimeoutSec <= 0)) {
     throw new Error(`Invalid positive number field "gateTimeoutSec" in ${sourceLabel}.`);
+  }
+  if (obj.maxCostUsd !== undefined && obj.maxCostUsd !== null) {
+    if (typeof obj.maxCostUsd !== "number" || !Number.isFinite(obj.maxCostUsd) || obj.maxCostUsd <= 0) {
+      throw new Error(`Invalid positive number field "maxCostUsd" in ${sourceLabel}.`);
+    }
+  }
+  if (obj.pricing !== undefined && obj.pricing !== null) {
+    if (typeof obj.pricing !== "object" || Array.isArray(obj.pricing)) {
+      throw new Error(`Invalid object field "pricing" in ${sourceLabel}.`);
+    }
   }
   if (obj.denyCommandPatterns) {
     validateCommandPatterns(obj.denyCommandPatterns);
@@ -332,6 +346,25 @@ export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
       userConfig.extraCaCerts,
       DEFAULT_CONFIG.extraCaCerts
     ),
+    pricingFile: pick(
+      cli.pricing,
+      env.ZCODE_LIGONG_PRICING,
+      profile?.pricingFile,
+      userConfig.pricingFile,
+      DEFAULT_CONFIG.pricingFile
+    ),
+    pricing: {
+      ...(userConfig.pricing || {}),
+      ...(profile?.pricing || {}),
+    },
+    maxCostUsd: pick(
+      cli.maxCostUsd,
+      parseNumEnv(env.ZCODE_LIGONG_MAX_COST_USD),
+      profile?.maxCostUsd,
+      userConfig.maxCostUsd,
+      DEFAULT_CONFIG.maxCostUsd
+    ),
+    delivery: pick(cli.delivery, env.ZCODE_LIGONG_DELIVERY, profile?.delivery, userConfig.delivery, DEFAULT_CONFIG.delivery),
     engine: pick(cli.engine, env.ZCODE_LIGONG_ENGINE, profile?.engine, userConfig.engine, null),
     builtinConfig: pick(
       cli.builtinConfig,

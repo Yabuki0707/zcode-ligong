@@ -6,6 +6,7 @@ import { redactSecrets } from "./trace.mjs";
 
 const MAX_STDERR_BYTES = 64 * 1024;
 const MAX_TIMEOUT_MS = 2147483647;
+const ALLOWED_DELIVERY_MODES = new Set(["auto", "startNow", "queue", "guide"]);
 
 function extractBlockText(content) {
   if (typeof content === "string") return { text: content, reasoning: "" };
@@ -572,7 +573,22 @@ export class ZCodeAppServerClient {
     });
   }
 
-  async sendTurn({ sessionId, content, modelSelection, timeoutMs = 300000, maxToolCalls = null, maxTokens = null }) {
+  async sendTurn({
+    sessionId,
+    content,
+    modelSelection,
+    attachments = [],
+    delivery = undefined,
+    timeoutMs = 300000,
+    maxToolCalls = null,
+    maxTokens = null,
+  }) {
+    if (delivery !== undefined && !ALLOWED_DELIVERY_MODES.has(delivery)) {
+      const err = new Error(`Invalid delivery mode: ${String(delivery)}`);
+      err.code = "INVALID_DELIVERY_MODE";
+      throw err;
+    }
+
     const clampedMs = Math.min(Math.max(1, Math.floor(timeoutMs)), MAX_TIMEOUT_MS);
     const deadline = Date.now() + clampedMs;
     let finishResolve;
@@ -615,6 +631,8 @@ export class ZCodeAppServerClient {
 
     const payload = { sessionId, content };
     if (modelSelection) payload.modelSelection = modelSelection;
+    if (Array.isArray(attachments) && attachments.length > 0) payload.attachments = attachments;
+    if (delivery !== undefined) payload.delivery = delivery;
     if (this.allowTools?.length > 0) payload.toolAllowlist = this.allowTools;
     if (this.denyTools?.length > 0) payload.toolDenylist = this.denyTools;
 
@@ -654,6 +672,31 @@ export class ZCodeAppServerClient {
       clearTimeout(timer);
       this.turnState = null;
     }
+  }
+
+  async forkSession({ sessionId, target = { kind: "latestCheckpoint" }, expectedRevision } = {}) {
+    if (!sessionId) {
+      const err = new Error("sessionId is required for forkSession");
+      err.code = "INVALID_SESSION_ID";
+      throw err;
+    }
+    const params = { sessionId };
+    if (target !== undefined) params.target = target;
+    if (expectedRevision !== undefined) params.expectedRevision = expectedRevision;
+    return this.call("session/fork", params);
+  }
+
+  async compactSession({ sessionId, inputId, instructions, expectedRevision } = {}) {
+    if (!sessionId) {
+      const err = new Error("sessionId is required for compactSession");
+      err.code = "INVALID_SESSION_ID";
+      throw err;
+    }
+    const params = { sessionId };
+    if (inputId !== undefined) params.inputId = inputId;
+    if (instructions !== undefined) params.instructions = instructions;
+    if (expectedRevision !== undefined) params.expectedRevision = expectedRevision;
+    return this.call("session/compact", params);
   }
 
   async closeSession(sessionId) {
