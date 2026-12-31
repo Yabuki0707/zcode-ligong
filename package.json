@@ -1,6 +1,6 @@
 {
   "name": "zcode-ligong",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Headless agent-oriented CLI wrapper for ZCode with isolated sessions, thinking & tool-call auditing, permission guards, and pi-compatible JSONL output.",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

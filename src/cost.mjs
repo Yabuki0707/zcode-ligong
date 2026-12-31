@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { APP_VERSION } from "./constants.mjs";
 import { redactSecrets } from "./trace.mjs";
 
 export const DEFAULT_PRICING_TABLE = Object.freeze({});
@@ -381,7 +382,7 @@ function resolveSpanStatus(statusText, hasErrors = false) {
 
 export function exportTracesToOtel(
   summaries,
-  { serviceName = "zcode-ligong", serviceVersion = "1.0.0", pricingTable = DEFAULT_PRICING_TABLE } = {}
+  { serviceName = "zcode-ligong", serviceVersion = APP_VERSION, pricingTable = DEFAULT_PRICING_TABLE } = {}
 ) {
   if (!Array.isArray(summaries)) {
     throw new TypeError("summaries must be an array.");
