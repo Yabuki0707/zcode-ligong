@@ -1262,10 +1262,11 @@ test("security regressions cover fail-closed missing toolName, traversal, json r
   assert.throws(() => assertSafeSessionId("../escape"), (err) => err.code === "INVALID_SESSION_ID");
   assert.throws(() => new TraceRecorder(path.join(root, "traces"), "a/b"), (err) => err.code === "INVALID_SESSION_ID");
 
-  const leakedJson = '{"apiKey": "supersecretvalue123", "token": "ghp_1234567890abcdefghij"}';
+  const fakeGh = "ghp_" + "1234567890abcdefghij";
+  const leakedJson = `{"apiKey": "supersecretvalue123", "token": "${fakeGh}"}`;
   const redacted = redactSecrets(leakedJson);
   assert.ok(!redacted.includes("supersecretvalue123"));
-  assert.ok(!redacted.includes("ghp_1234567890abcdefghij"));
+  assert.ok(!redacted.includes(fakeGh));
 
   const circular = { label: "ok" };
   circular.self = circular;
@@ -1279,7 +1280,7 @@ test("security regressions cover fail-closed missing toolName, traversal, json r
       config: {
         providerConfigRules: {
           providerRules: [
-            { providerId: "magpie", config: { displayName: "Magpie", enabled: true } },
+            { providerId: "demo", config: { displayName: "Demo Provider", enabled: true } },
             { providerId: "off", config: { enabled: false } },
           ],
         },
@@ -1288,8 +1289,8 @@ test("security regressions cover fail-closed missing toolName, traversal, json r
     "utf8"
   );
   const summary = readSanitizedProviderSummary(pcPath);
-  assert.equal(summary.providers[0].id, "magpie");
-  assert.equal(summary.providers[0].label, "Magpie");
+  assert.equal(summary.providers[0].id, "demo");
+  assert.equal(summary.providers[0].label, "Demo Provider");
   assert.equal(summary.providers[1].enabled, false);
 
   const { main } = await import("../src/cli.mjs");
@@ -1300,4 +1301,119 @@ test("security regressions cover fail-closed missing toolName, traversal, json r
   assert.throws(() => parseArgs(["--mode"]));
   assert.throws(() => parseArgs(["--mode", "--output", "json"]));
   assert.deepEqual(parseArgs(["--output=json", "-p", "hi"]).opts, { output: "json", prompt: "hi" });
+});
+
+test("lint scanner catches template interpolation comments, regex ambiguity, and Rust comments", async () => {
+  const { findCommentsInCode, findCommentsInRust, scanJavaScript } = await import("../scripts/lint.mjs");
+
+  const tmpl = "const x = `hello ${fn(/* hidden */ 1)} world`;";
+  assert.deepEqual(findCommentsInCode(tmpl), [{ line: 1, kind: "block-comment" }]);
+
+  const nestedTmpl = "const x = `a ${`b ${/* nested */ 2}`} c`;";
+  assert.deepEqual(findCommentsInCode(nestedTmpl), [{ line: 1, kind: "block-comment" }]);
+
+  const regexAfterIf = "if (ok) /http:\\/\\//.test(s);";
+  assert.deepEqual(findCommentsInCode(regexAfterIf), []);
+
+  const divAfterExpr = "const r = (a + b) / 2;\nconst s = (c + d) / 3;";
+  assert.deepEqual(findCommentsInCode(divAfterExpr), []);
+
+  const forVar = "for (var i = 0; i < 3; i++) {}";
+  assert.match(scanJavaScript(forVar).strippedCode, /\bvar\s+i/);
+
+  const templateVar = "const s = `var notACodeVar = 1`;";
+  assert.doesNotMatch(scanJavaScript(templateVar).strippedCode, /\bvar\s+/);
+
+  const rsClean = 'fn f<\'a>(x: &\'a str) -> &\'a str { let _ = r#"// not a comment /* nope */"#; let _ = \'/\'; x }';
+  assert.deepEqual(findCommentsInRust(rsClean), []);
+
+  const rsComment = 'fn f() {\n  /* outer /* inner */ still outer */\n  let _ = 1; // line\n}';
+  assert.deepEqual(findCommentsInRust(rsComment), [
+    { line: 2, kind: "block-comment" },
+    { line: 3, kind: "line-comment" },
+  ]);
+});
+
+test("rust zcl-core helper parity, fallback, and supervise process cleanup", async (t) => {
+  const { getNativeBackendInfo, resolveNativeBinary } = await import("../src/native.mjs");
+  const { listTraces, redactSecretsBatch, summarizeTrace, summarizeTraceFromFile, readTraceEvents } = await import("../src/trace.mjs");
+  const { spawn } = await import("node:child_process");
+
+  assert.equal(resolveNativeBinary({ ZCODE_LIGONG_NO_RUST: "1" }), null);
+  assert.equal(getNativeBackendInfo({ ZCODE_LIGONG_NO_RUST: "1" }).reason, "disabled_by_env");
+
+  const info = getNativeBackendInfo();
+  if (!info.enabled) return;
+
+  const root = makeTempDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }));
+  const tracesDir = path.join(root, "traces");
+  fs.mkdirSync(tracesDir, { recursive: true });
+  const tracePath = path.join(tracesDir, "sess_parity.jsonl");
+  const lines = [
+    { type: "session", sessionId: "sess_parity", mode: "plan", model: "demo/m1", prompt: "hi there", isolatedDb: true },
+    { type: "thinking", delta: "alpha " },
+    { type: "thinking", delta: "beta" },
+    { type: "tool_start", callId: "t1", name: "Read", input: { file: "a.txt" }, ts: "2026-01-01T00:00:00.000Z" },
+    { type: "tool_end", callId: "t1", name: "Read", output: "ok", status: "completed", durationMs: 7, ts: "2026-01-01T00:00:00.007Z" },
+    { type: "text_delta", delta: "done" },
+    { type: "turn_end", stopReason: "success", durationMs: 42, usage: { inputTokens: 12, outputTokens: 3 } },
+  ];
+  fs.writeFileSync(tracePath, lines.map((l) => JSON.stringify(l)).join("\n") + "\n", "utf8");
+
+  const rustList = listTraces(tracesDir);
+  const jsList = listTraces(tracesDir, { ...process.env, ZCODE_LIGONG_NO_RUST: "1" });
+  assert.deepEqual(rustList, jsList);
+
+  const rustSummary = summarizeTraceFromFile(tracePath);
+  const jsSummary = summarizeTrace(readTraceEvents(tracePath));
+  assert.deepEqual(rustSummary, jsSummary);
+
+  const secret = "sk-" + "abcdefghijklmnopqrstuvwxyz012345";
+  const payload = { msg: `token=${secret}`, apiKey: "hide", nested: { safe: 1 } };
+  assert.deepEqual(redactSecretsBatch(payload), redactSecrets(payload));
+
+  const childScript = path.join(root, "parent.mjs");
+  const grandScript = path.join(root, "grand.mjs");
+  fs.writeFileSync(grandScript, "setInterval(() => {}, 10000);\n", "utf8");
+  fs.writeFileSync(
+    childScript,
+    `import { spawn } from "node:child_process";\n` +
+      `const g = spawn(process.execPath, [${JSON.stringify(grandScript)}], { stdio: "ignore" });\n` +
+      `process.stdout.write(String(g.pid) + "\\n");\n` +
+      `setInterval(() => {}, 10000);\n`,
+    "utf8"
+  );
+
+  const sup = spawn(info.binary, ["supervise", "--cwd", root, "--", process.execPath, childScript], {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  const grandPid = await new Promise((resolve, reject) => {
+    let out = "";
+    const timer = setTimeout(() => reject(new Error("timed out waiting for grandchild pid")), 5000);
+    sup.stdout.on("data", (chunk) => {
+      out += chunk.toString();
+      const line = out.trim();
+      if (/^\d+$/.test(line)) {
+        clearTimeout(timer);
+        resolve(Number(line));
+      }
+    });
+    sup.on("error", reject);
+  });
+
+  const isAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code === "EPERM";
+    }
+  };
+  assert.equal(isAlive(grandPid), true);
+  sup.kill(process.platform === "win32" ? "SIGKILL" : "SIGTERM");
+  await new Promise((resolve) => sup.once("close", resolve));
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(isAlive(grandPid), false);
 });

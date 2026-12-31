@@ -1,6 +1,6 @@
 export default [
   {
-    ignores: ["node_modules/**", "traces/**", "db/**"],
+    ignores: ["node_modules/**", "traces/**", "db/**", "crates/*/target/**"],
   },
   {
     files: ["**/*.mjs"],

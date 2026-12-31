@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import readline from "node:readline";
+import { resolveNativeBinary } from "./native.mjs";
 import { evaluatePermissionRequest } from "./policy.mjs";
+import { redactSecrets } from "./trace.mjs";
 
 const MAX_STDERR_BYTES = 64 * 1024;
 const MAX_TIMEOUT_MS = 2147483647;
@@ -149,7 +151,7 @@ function handleSessionEvent(params, state, emit) {
   }
 }
 
-function killProcessTree(child) {
+function killProcessTree(child, { supervised = false, jobHealthy = true } = {}) {
   if (!child || child.exitCode !== null || child.signalCode !== null) {
     return Promise.resolve();
   }
@@ -158,16 +160,26 @@ function killProcessTree(child) {
 
   return new Promise((resolve) => {
     let settled = false;
+    let killEscalation = null;
     const done = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (killEscalation) clearTimeout(killEscalation);
       resolve();
     };
     const timer = setTimeout(done, 2500);
     child.once("close", done);
 
     if (process.platform === "win32") {
+      if (supervised && jobHealthy) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          done();
+        }
+        return;
+      }
       try {
         const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
           stdio: "ignore",
@@ -200,6 +212,17 @@ function killProcessTree(child) {
         done();
       }
     }
+    killEscalation = setTimeout(() => {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          done();
+        }
+      }
+    }, 1500);
   });
 }
 
@@ -209,6 +232,7 @@ export class ZCodeAppServerClient {
     nodeExecutable = process.execPath,
     cwd,
     env,
+    nativeEnv = env,
     mode = "plan",
     allowTools = [],
     denyTools = [],
@@ -220,6 +244,7 @@ export class ZCodeAppServerClient {
     this.nodeExecutable = nodeExecutable;
     this.cwd = cwd;
     this.env = env;
+    this.nativeEnv = nativeEnv;
     this.mode = mode;
     this.allowTools = allowTools;
     this.denyTools = denyTools;
@@ -241,10 +266,18 @@ export class ZCodeAppServerClient {
     this.storageReadyPromise.catch(() => {});
     this.turnState = null;
     this.closed = false;
+    this.supervised = false;
   }
 
   start() {
-    this.child = spawn(this.nodeExecutable, [this.enginePath, "app-server", "--stdio"], {
+    const nativeBin = resolveNativeBinary(this.nativeEnv);
+    this.supervised = Boolean(nativeBin);
+    const command = nativeBin || this.nodeExecutable;
+    const args = nativeBin
+      ? ["supervise", "--cwd", this.cwd, "--", this.nodeExecutable, this.enginePath, "app-server", "--stdio"]
+      : [this.enginePath, "app-server", "--stdio"];
+
+    this.child = spawn(command, args, {
       cwd: this.cwd,
       env: this.env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -270,7 +303,7 @@ export class ZCodeAppServerClient {
     });
 
     this.child.on("close", (code, signal) => {
-      const stderrSummary = this.stderrText.trim();
+      const stderrSummary = redactSecrets(this.stderrText.trim());
       const err = new Error(
         `ZCode app-server exited unexpectedly (code=${code}, signal=${signal})` +
           (stderrSummary ? `: ${stderrSummary.slice(0, 600)}` : "")
@@ -589,6 +622,7 @@ export class ZCodeAppServerClient {
     } catch {
       this.child?.stdin?.destroy?.();
     }
-    await killProcessTree(this.child);
+    const jobHealthy = !/failed to (?:create Windows|assign child process to) Job Object/i.test(this.stderrText);
+    await killProcessTree(this.child, { supervised: this.supervised, jobHealthy });
   }
 }

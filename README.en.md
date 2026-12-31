@@ -77,7 +77,7 @@ flowchart LR
 ## Quick Start
 
 ```bash
-git clone <your-repo-url> zcode-ligong
+git clone https://github.com/Yabuki0707/zcode-ligong.git zcode-ligong
 cd zcode-ligong
 npm link
 

@@ -60,7 +60,7 @@ Sin parches, sin proxy de API y con cero dependencias de runtime. Habla directam
 ## Inicio rápido
 
 ```bash
-git clone <your-repo-url> zcode-ligong
+git clone https://github.com/Yabuki0707/zcode-ligong.git zcode-ligong
 cd zcode-ligong
 npm link
 

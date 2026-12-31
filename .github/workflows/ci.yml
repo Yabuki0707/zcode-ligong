@@ -10,16 +10,33 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        node: [20, 22]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [18, 20, 22]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - name: Static analysis
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: JS static analysis (built-in)
         run: npm run lint
-      - name: Unit & integration tests
+      - name: Install oxlint
+        run: npm install --no-save oxlint
+      - name: JS static analysis (oxlint)
+        run: npx --no-install oxlint --config .oxlintrc.json bin src scripts test
+      - name: Rust format & clippy
+        run: npm run lint:rust
+      - name: Rust unit tests & release build
+        run: |
+          npm run test:rust
+          npm run build:rust
+      - name: Unit & integration tests (with zcl-core)
+        run: npm test
+      - name: Unit & integration tests (JS fallback)
+        env:
+          ZCODE_LIGONG_NO_RUST: "1"
         run: npm test
       - name: Mutation tests
         run: npm run mutate

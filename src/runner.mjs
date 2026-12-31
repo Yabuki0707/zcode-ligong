@@ -202,6 +202,7 @@ export async function runPrompt({
       enginePath: ctx.enginePath,
       cwd: resolvedCwd,
       env: childEnv,
+      nativeEnv: env,
       mode: ctx.mode,
       allowTools: ctx.cfg.allowTools,
       denyTools: ctx.cfg.denyTools,

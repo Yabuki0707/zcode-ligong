@@ -1,12 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
+import { runNativeJson } from "./native.mjs";
 
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 const SECRET_VALUE_PATTERNS = [
   [/sk-[a-zA-Z0-9_-]{16,}/g, "[REDACTED_KEY]"],
+  [/\bsk_live_[a-zA-Z0-9]{16,}/g, "[REDACTED_KEY]"],
   [/\b(?:ghp|gho|ghu|ghs|ghr)_[a-zA-Z0-9]{20,}/g, "[REDACTED_TOKEN]"],
   [/\bgithub_pat_[a-zA-Z0-9_]{20,}/g, "[REDACTED_TOKEN]"],
+  [/\b(?:hf_|glpat-|npm_)[a-zA-Z0-9_-]{16,}/g, "[REDACTED_TOKEN]"],
   [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED_KEY]"],
   [/\bAIza[0-9A-Za-z_-]{30,}\b/g, "[REDACTED_KEY]"],
   [/\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g, "[REDACTED_TOKEN]"],
@@ -14,11 +17,11 @@ const SECRET_VALUE_PATTERNS = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]"],
   [/\bBearer\s+[a-zA-Z0-9._+/=-]{8,}/gi, "Bearer [REDACTED_TOKEN]"],
   [/\bBasic\s+[a-zA-Z0-9+/=]{8,}/gi, "Basic [REDACTED_TOKEN]"],
-  [/(https?:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi, "$1[REDACTED]$3"],
-  [/((?:api[_-]?key|x-api-key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|token|secret|password|passwd|passphrase)["']?\s*[:=]\s*["']?)([^"'\s,}]{6,})/gi, "$1[REDACTED]"],
+  [/((?:https?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqps?):\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi, "$1[REDACTED]$3"],
+  [/((?:api[_-]?key|x-api-key|api[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|id[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|private[_-]?key|token|secret|password|passwd|passphrase)(?:\\?["'])?[ \t]*[:=][ \t]*(?:\\?["'])?)([^"'\s,\\}]{6,})/gi, "$1[REDACTED]"],
 ];
 
-const SENSITIVE_KEY_RE = /^(?:api[_-]?key|x-api-key|authorization|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|token|secret|password|passwd|passphrase|credentials|cookie|set-cookie)$/i;
+const SENSITIVE_KEY_RE = /^(?:api[_-]?key|x-api-key|api[_-]?secret|authorization|proxy-authorization|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|id[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|private[_-]?key|token|secret|password|passwd|passphrase|credentials|cookie|set-cookie)$/i;
 
 export function assertSafeSessionId(sessionId) {
   const value = String(sessionId ?? "").trim();
@@ -143,12 +146,38 @@ export class TraceRecorder {
   }
 }
 
-export function listTraces(tracesDir) {
+export function redactSecretsBatch(value, env = process.env) {
+  let serialized;
+  try {
+    serialized = JSON.stringify(value);
+  } catch {
+    return redactSecrets(value);
+  }
+  const native = runNativeJson(["trace", "redact"], {
+    input: serialized,
+    env,
+  });
+  if (native.ok) return native.data;
+  return redactSecrets(value);
+}
+
+export function listTraces(tracesDir, env = process.env) {
   if (!fs.existsSync(tracesDir)) return [];
+  const native = runNativeJson(["trace", "list", "--dir", path.resolve(tracesDir)], { env });
+  if (native.ok && Array.isArray(native.data)) {
+    return native.data;
+  }
   const files = fs
     .readdirSync(tracesDir)
     .filter((f) => f.endsWith(".jsonl"))
-    .map((f) => path.join(tracesDir, f));
+    .map((f) => path.join(tracesDir, f))
+    .filter((f) => {
+      try {
+        return fs.lstatSync(f).isFile();
+      } catch {
+        return false;
+      }
+    });
 
   const items = [];
   for (const file of files) {
@@ -221,6 +250,14 @@ export function readTraceEvents(filePath) {
     }
   }
   return events;
+}
+
+export function summarizeTraceFromFile(filePath, env = process.env) {
+  const native = runNativeJson(["trace", "summarize", "--file", path.resolve(filePath)], { env });
+  if (native.ok && native.data && typeof native.data === "object") {
+    return native.data;
+  }
+  return summarizeTrace(readTraceEvents(filePath));
 }
 
 export function summarizeTrace(events) {

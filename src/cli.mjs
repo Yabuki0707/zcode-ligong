@@ -2,9 +2,10 @@ import fs from "node:fs";
 import { APP_NAME, APP_VERSION, VALID_OUTPUTS, VALID_REASONING_LEVELS } from "./constants.mjs";
 import { writeDefaultConfig } from "./config.mjs";
 import { detectStaleBaseUrl } from "./env.mjs";
+import { getNativeBackendInfo } from "./native.mjs";
 import { formatModelString } from "./paths.mjs";
 import { resolveRuntimeContext, runPrompt } from "./runner.mjs";
-import { listTraces, readTraceEvents, resolveTraceFile, summarizeTrace } from "./trace.mjs";
+import { listTraces, redactSecrets, resolveTraceFile, summarizeTraceFromFile } from "./trace.mjs";
 
 const MAX_TIMEOUT_SEC = 2147483;
 const MAX_STDIN_BYTES = 10 * 1024 * 1024;
@@ -166,6 +167,7 @@ async function readStdin() {
 function handleDoctor(opts) {
   const ctx = resolveRuntimeContext({ cli: opts });
   const stale = detectStaleBaseUrl(process.env, ctx.providerSummary);
+  const nativeBackend = getNativeBackendInfo(process.env);
   const report = {
     name: APP_NAME,
     version: APP_VERSION,
@@ -187,7 +189,8 @@ function handleDoctor(opts) {
     configFile: ctx.cfg.configFile,
     configFileExists: fs.existsSync(ctx.cfg.configFile),
     profiles: Object.keys(ctx.cfg.profiles),
-    staleBaseUrl: stale,
+    staleBaseUrl: redactSecrets(stale),
+    nativeBackend,
   };
 
   if (opts.json) {
@@ -205,9 +208,10 @@ function handleDoctor(opts) {
       `[INFO] session db (${report.isolatedDb ? "isolated" : "shared"}): ${report.sessionDbPath}`,
       `[INFO] traces dir: ${report.tracesDir}`,
       `[INFO] profiles: ${report.profiles.join(", ")}`,
+      `[INFO] rust helper: ${nativeBackend.enabled ? `enabled (${nativeBackend.binary}, features=${nativeBackend.features.join(",")})` : `fallback (${nativeBackend.reason})`}`,
     ];
-    if (stale) {
-      lines.push(`[WARN] stale ZCODE_BASE_URL detected: ${stale.value} (${stale.reason})`);
+    if (report.staleBaseUrl) {
+      lines.push(`[WARN] stale ZCODE_BASE_URL detected: ${report.staleBaseUrl.value} (${report.staleBaseUrl.reason})`);
     }
     process.stdout.write(lines.join("\n") + "\n");
   }
@@ -218,7 +222,7 @@ function handleModels(opts) {
   const ctx = resolveRuntimeContext({ cli: opts });
   const payload = {
     activeModel: formatModelString(ctx.modelSelection),
-    providers: ctx.providerSummary.providers,
+    providers: redactSecrets(ctx.providerSummary.providers),
   };
   if (opts.json) {
     process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
@@ -248,7 +252,7 @@ function handleConfig(sub, opts) {
     return 0;
   }
   if (action === "show") {
-    process.stdout.write(JSON.stringify(ctx.cfg, null, 2) + "\n");
+    process.stdout.write(JSON.stringify(redactSecrets(ctx.cfg), null, 2) + "\n");
     return 0;
   }
   throw new Error(`Unknown config subcommand: ${action}. Use init | show | path.`);
@@ -347,8 +351,7 @@ function handleTraceOrSessions(cmd, sub, arg, opts) {
     if (!target) throw new Error("Missing <sessionId>.");
     const file = resolveTraceFile(tracesDir, target);
     if (!file) throw new Error(`Trace not found for session: ${target}`);
-    const events = readTraceEvents(file);
-    const summary = summarizeTrace(events);
+    const summary = summarizeTraceFromFile(file);
     if (cmd === "inspect" && !opts.json) {
       const thinkingPreview = summary.reasoning ? summary.reasoning.slice(0, 400) : "(none)";
       const lines = [

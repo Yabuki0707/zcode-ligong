@@ -79,7 +79,7 @@ flowchart LR
 
 ```bash
 # 1. 克隆并链接（Node.js >= 18，无需 npm install）
-git clone <your-repo-url> zcode-ligong
+git clone https://github.com/Yabuki0707/zcode-ligong.git zcode-ligong
 cd zcode-ligong
 npm link
 
@@ -89,12 +89,12 @@ zcode-ligong models
 ```
 
 ```text
-zcode-ligong 0.1.0 (node v24.14.0, win32)
+zcode-ligong 0.1.0 (node v20.x, win32)
 [OK] engine: C:\...\ZCode\resources\glm\zcode.cjs
 [OK] builtin-config: C:\...\ZCode\resources\config\provider\zcode-builtin.json
 [OK] provider-config: C:\...\.zcode\v2\provider_config.json
 [OK] credentials: C:\...\.zcode\v2\credentials.json
-[INFO] default model: magpie/cherry-plus/deepseek-v4.1-flash-1214#max
+[INFO] default model: provider/model#high
 [INFO] default mode: plan
 [INFO] session db (isolated): C:\...\.zcode-ligong\db\db.sqlite
 [INFO] traces dir: C:\...\.zcode-ligong\traces

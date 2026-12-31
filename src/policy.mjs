@@ -41,8 +41,11 @@ function scanUpwardForConfigs(startDir, hits) {
         }
         current = path.join(current, entry);
       }
-      if (matched && !hits.includes(current)) {
-        hits.push(current);
+      if (matched) {
+        const key = process.platform === "win32" ? current.toLowerCase() : current;
+        if (!hits.some((h) => (process.platform === "win32" ? h.toLowerCase() === key : h === key))) {
+          hits.push(current);
+        }
       }
     }
     const parent = path.dirname(dir);
@@ -57,7 +60,8 @@ export function findProjectZCodeConfigs(startDir) {
   scanUpwardForConfigs(logical, hits);
   try {
     const real = fs.realpathSync(logical);
-    if (real !== logical) scanUpwardForConfigs(real, hits);
+    const samePath = process.platform === "win32" ? real.toLowerCase() === logical.toLowerCase() : real === logical;
+    if (!samePath) scanUpwardForConfigs(real, hits);
   } catch (err) {
     if (err?.code !== "ENOENT") {
       const wrapped = new Error(`Cannot resolve realpath for "${logical}": ${err.message}`);
