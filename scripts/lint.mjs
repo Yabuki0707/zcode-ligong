@@ -8,6 +8,7 @@ const JS_SCAN_DIRS = ["bin", "src", "scripts", "test"];
 const JS_EXTRA_FILES = ["eslint.config.mjs"];
 const RS_SCAN_DIRS = [path.join("crates", "zcl-core", "src")];
 const DATA_SCAN_FILES = [
+  "AGENTS.md",
   "package.json",
   ".oxlintrc.json",
   "README.md",
@@ -19,8 +20,10 @@ const DATA_SCAN_FILES = [
   path.join(".github", "workflows", "ci.yml"),
   path.join(".github", "workflows", "release.yml"),
   path.join("docs", "architecture.md"),
+  path.join("docs", "benchmarks.md"),
   path.join("docs", "protocol.md"),
   path.join("docs", "subagent-guide.md"),
+  path.join("bench", "tasks.json"),
   path.join("integrations", "README.md"),
   path.join("integrations", "zcode-ligong", "SKILL.md"),
   path.join("integrations", "workflows", "auto-review.md"),
@@ -651,6 +654,8 @@ export function lintFiles() {
     checkCommonTextRules(rel, content, errors);
   }
 
+  checkRepoInvariants(errors);
+
   return {
     errors,
     totalFiles: jsFiles.length + rsFiles.length + dataFiles.length,
@@ -658,6 +663,74 @@ export function lintFiles() {
     rsCount: rsFiles.length,
     dataCount: dataFiles.length,
   };
+}
+
+function checkRepoInvariants(errors) {
+  const pkgPath = path.join(ROOT, "package.json");
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+  const pkgVersion = pkg.version;
+
+  const cliHelpPath = path.join(ROOT, "src", "cli-help.mjs");
+  const cliHelp = fs.readFileSync(cliHelpPath, "utf8");
+  const cliVerMatch = cliHelp.match(/export const APP_VERSION = "([^"]+)";/);
+  if (!cliVerMatch || cliVerMatch[1] !== pkgVersion) {
+    errors.push(
+      `src/cli-help.mjs: APP_VERSION (${cliVerMatch?.[1] || "missing"}) does not match package.json version (${pkgVersion})`
+    );
+  }
+  if (/^\s*import\b/m.test(cliHelp)) {
+    errors.push("src/cli-help.mjs: must not contain import statements (cold-start fast-exit invariant)");
+  }
+
+  const binPath = path.join(ROOT, "bin", "zcode-ligong.mjs");
+  const binContent = fs.readFileSync(binPath, "utf8");
+  if (/^\s*import\s+/m.test(binContent)) {
+    errors.push("bin/zcode-ligong.mjs: must not contain static import statements (use dynamic import())");
+  }
+
+  const cargoPath = path.join(ROOT, "crates", "zcl-core", "Cargo.toml");
+  if (fs.existsSync(cargoPath)) {
+    const cargo = fs.readFileSync(cargoPath, "utf8");
+    const cargoVerMatch = cargo.match(/^version\s*=\s*"([^"]+)"/m);
+    if (!cargoVerMatch || cargoVerMatch[1] !== pkgVersion) {
+      errors.push(
+        `crates/zcl-core/Cargo.toml: version (${cargoVerMatch?.[1] || "missing"}) does not match package.json version (${pkgVersion})`
+      );
+    }
+  }
+
+  const timeoutSecMatch = cliHelp.match(/export const MAX_TIMEOUT_SEC = (\d+);/);
+  const protocolPath = path.join(ROOT, "src", "protocol.mjs");
+  const protocolContent = fs.readFileSync(protocolPath, "utf8");
+  const timeoutMsMatch = protocolContent.match(/const MAX_TIMEOUT_MS = (\d+);/);
+  if (timeoutSecMatch && timeoutMsMatch) {
+    const expectedSec = Math.floor(Number(timeoutMsMatch[1]) / 1000);
+    if (Number(timeoutSecMatch[1]) !== expectedSec) {
+      errors.push(
+        `src/cli-help.mjs: MAX_TIMEOUT_SEC (${timeoutSecMatch[1]}) must equal floor(MAX_TIMEOUT_MS / 1000) (${expectedSec})`
+      );
+    }
+  }
+
+  const testScript = String(pkg.scripts?.test || "");
+  for (const file of collectByExt("test", ".test.mjs")) {
+    const rel = path.relative(ROOT, file).replace(/\\/g, "/");
+    if (!testScript.includes(rel)) {
+      errors.push(`package.json: scripts.test omits ${rel}`);
+    }
+  }
+
+  const usageContent = fs.readFileSync(path.join(ROOT, "src", "shared", "usage.mjs"), "utf8");
+  const traceRsContent = fs.readFileSync(path.join(ROOT, "crates", "zcl-core", "src", "trace.rs"), "utf8");
+  const jsCacheMatch = usageContent.match(/export const CACHE_READ_TOKEN_KEYS = \[([\s\S]*?)\];/);
+  if (jsCacheMatch) {
+    const jsKeys = [...jsCacheMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    for (const key of jsKeys) {
+      if (!traceRsContent.includes(`"${key}"`)) {
+        errors.push(`crates/zcl-core/src/trace.rs: missing cache-read token key "${key}" present in src/shared/usage.mjs`);
+      }
+    }
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

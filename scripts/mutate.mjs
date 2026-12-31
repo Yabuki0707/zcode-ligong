@@ -185,8 +185,44 @@ const MUTANTS = [
   {
     id: "worktree-refuse-non-managed-branch",
     file: "src/worktree.mjs",
-    find: "if (!branchName.startsWith(MANAGED_BRANCH_PREFIX)) {",
+    find: "if (!name || name.startsWith(\"-\") || !name.startsWith(MANAGED_BRANCH_PREFIX)) {",
+    replace: "if (!name || name.startsWith(\"-\")) {",
+  },
+  {
+    id: "worktree-apply-allow-dirty",
+    file: "src/worktree.mjs",
+    find: "if (info.dirtySource) {",
     replace: "if (false) {",
+  },
+  {
+    id: "jobs-clean-delete-running",
+    file: "src/jobs.mjs",
+    find: 'if (job.status === "running") {\n      skippedRunning.push(job.jobId);\n      continue;\n    }',
+    replace: "if (false) {}",
+  },
+  {
+    id: "jobs-cancel-finished-pid-reuse",
+    file: "src/jobs.mjs",
+    find: 'if (record.status !== "running") {\n    return record;\n  }',
+    replace: "if (false) {}",
+  },
+  {
+    id: "json-schema-skip-redos-guard",
+    file: "src/shared/json-schema.mjs",
+    find: "if (frame.quantifiedAtoms > 0 && !isSafeDelimiterPrefixedGroup(body)) {",
+    replace: "if (false) {",
+  },
+  {
+    id: "runner-retry-after-tool-call",
+    file: "src/runner.mjs",
+    find: 'if ((mode !== "plan" || resumed) && hasToolActivity) return false;',
+    replace: "void hasToolActivity;",
+  },
+  {
+    id: "trace-resume-last-ignore-slot",
+    file: "src/trace.mjs",
+    find: "if (slot !== null && slot !== undefined && (sessionEv.slot || null) !== slot) continue;",
+    replace: "void slot;",
   },
   {
     id: "glob-prefix-match-broken",
