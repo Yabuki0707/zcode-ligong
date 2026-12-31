@@ -1,0 +1,31 @@
+{
+  "profiles": {
+    "reviewer": {
+      "description": "Read-only code review subagent.",
+      "mode": "plan",
+      "denyTools": ["Edit", "Write", "Bash"],
+      "timeoutSec": 180,
+      "systemHint": "Focus on concrete bugs, regressions, edge cases, and security issues. Cite file paths and line numbers."
+    },
+    "explorer": {
+      "description": "Read-only repository exploration subagent.",
+      "mode": "plan",
+      "denyTools": ["Edit", "Write"],
+      "timeoutSec": 180,
+      "systemHint": "Return concise architecture findings with exact file paths. Never modify files."
+    },
+    "worker": {
+      "description": "Scoped implementation subagent.",
+      "mode": "build",
+      "denyCommandPatterns": ["rm\\s+-rf\\s+/", "git\\s+push\\s+--force", "format\\s+[a-z]:"],
+      "timeoutSec": 300,
+      "systemHint": "Make minimal changes strictly within scope and report verification results."
+    },
+    "quick-ask": {
+      "description": "Fast single-shot reasoning query with no tool execution.",
+      "mode": "plan",
+      "denyTools": ["Bash", "Edit", "Write", "Read", "WebFetch", "WebSearch"],
+      "timeoutSec": 60
+    }
+  }
+}

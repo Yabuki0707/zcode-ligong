@@ -1,0 +1,250 @@
+import fs from "node:fs";
+import path from "node:path";
+import { getDefaultLigongDir } from "./constants.mjs";
+import { validateCommandPatterns } from "./policy.mjs";
+
+export const DEFAULT_CONFIG = {
+  engine: null,
+  builtinConfig: null,
+  model: null,
+  reasoningLevel: null,
+  mode: "plan",
+  output: "text",
+  timeoutSec: 300,
+  shareDb: false,
+  lock: true,
+  trustProjectConfig: false,
+  allowTools: [],
+  denyTools: [],
+  denyCommandPatterns: [],
+  nativeSearchEnhancementsEnabled: false,
+  profiles: {
+    reviewer: {
+      description: "Read-only code reviewer focused on bugs, regressions, and security risks.",
+      mode: "plan",
+      denyTools: ["Edit", "Write", "Bash"],
+      systemHint:
+        "You are operating as a read-only code review subagent. Cite exact file paths and line numbers, and prioritize concrete bugs and risks over style nitpicks.",
+    },
+    explorer: {
+      description: "Read-only codebase exploration and architecture summary subagent.",
+      mode: "plan",
+      denyTools: ["Edit", "Write"],
+      systemHint:
+        "You are operating as a codebase exploration subagent. Do not modify files. Return concise, structured findings with exact file paths.",
+    },
+    worker: {
+      description: "Implementation subagent permitted to edit workspace files and run checks.",
+      mode: "build",
+      trustProjectConfig: false,
+      systemHint:
+        "You are operating as an implementation subagent. Stay strictly inside the requested scope, verify your changes, and summarize what you changed and tested.",
+    },
+  },
+};
+
+const BOOLEAN_FIELDS = ["shareDb", "lock", "trustProjectConfig", "nativeSearchEnhancementsEnabled"];
+const ARRAY_FIELDS = ["allowTools", "denyTools", "denyCommandPatterns"];
+
+function validateConfigObject(obj, sourceLabel) {
+  for (const field of BOOLEAN_FIELDS) {
+    if (obj[field] !== undefined && typeof obj[field] !== "boolean") {
+      throw new Error(`Invalid boolean field "${field}" in ${sourceLabel}.`);
+    }
+  }
+  for (const field of ARRAY_FIELDS) {
+    if (obj[field] !== undefined) {
+      if (!Array.isArray(obj[field]) || obj[field].some((item) => typeof item !== "string")) {
+        throw new Error(`Invalid string array field "${field}" in ${sourceLabel}.`);
+      }
+    }
+  }
+  if (obj.timeoutSec !== undefined && (typeof obj.timeoutSec !== "number" || !Number.isFinite(obj.timeoutSec) || obj.timeoutSec <= 0)) {
+    throw new Error(`Invalid positive number field "timeoutSec" in ${sourceLabel}.`);
+  }
+  if (obj.denyCommandPatterns) {
+    validateCommandPatterns(obj.denyCommandPatterns);
+  }
+}
+
+export function getLigongPaths(env = process.env) {
+  const root = getDefaultLigongDir(env);
+  return {
+    root,
+    configFile: path.join(root, "config.json"),
+    dbFile: path.join(root, "db", "db.sqlite"),
+    tracesDir: path.join(root, "traces"),
+    lockFile: path.join(root, "run.lock"),
+  };
+}
+
+export function loadUserConfig(configPath, { required = false } = {}) {
+  if (!configPath) return {};
+  if (!fs.existsSync(configPath)) {
+    if (required) {
+      throw new Error(`Config file not found: ${configPath}`);
+    }
+    return {};
+  }
+  const raw = fs.readFileSync(configPath, "utf8");
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Invalid config file (expected JSON object): ${configPath}`);
+  }
+  validateConfigObject(parsed, configPath);
+  if (parsed.profiles && typeof parsed.profiles === "object") {
+    for (const [name, prof] of Object.entries(parsed.profiles)) {
+      if (prof && typeof prof === "object") {
+        validateConfigObject(prof, `${configPath}#profiles.${name}`);
+      }
+    }
+  }
+  return parsed;
+}
+
+export function writeDefaultConfig(configPath, { force = false } = {}) {
+  fs.mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
+  if (fs.existsSync(configPath) && !force) {
+    return { created: false, path: configPath };
+  }
+  fs.writeFileSync(configPath, JSON.stringify(DEFAULT_CONFIG, null, 2) + "\n", {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  return { created: true, path: configPath };
+}
+
+export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
+  const paths = getLigongPaths(env);
+  const configFile = cli.config || paths.configFile;
+  const userConfig = loadUserConfig(configFile, { required: Boolean(cli.config) });
+
+  const profileName = cli.profile || env.ZCODE_LIGONG_PROFILE || userConfig.defaultProfile || null;
+  const profiles = {
+    ...DEFAULT_CONFIG.profiles,
+    ...(userConfig.profiles || {}),
+  };
+
+  let profile = null;
+  if (profileName) {
+    if (!Object.hasOwn(profiles, profileName)) {
+      throw new Error(
+        `Unknown profile "${profileName}". Available profiles: ${Object.keys(profiles).join(", ")}`
+      );
+    }
+    profile = profiles[profileName];
+  }
+
+  const pick = (cliVal, envVal, profileVal, userVal, defaultVal) => {
+    if (cliVal !== undefined) return cliVal;
+    if (envVal !== undefined && envVal !== "") return envVal;
+    if (profileVal !== undefined) return profileVal;
+    if (userVal !== undefined) return userVal;
+    return defaultVal;
+  };
+
+  const mergeLists = (...lists) => {
+    const out = [];
+    for (const l of lists) {
+      if (!Array.isArray(l)) continue;
+      for (const item of l) {
+        const s = String(item).trim();
+        if (s && !out.includes(s)) out.push(s);
+      }
+    }
+    return out;
+  };
+
+  const parseBoolEnv = (val) => {
+    if (val === undefined || val === "") return undefined;
+    const lower = String(val).toLowerCase();
+    if (["1", "true", "yes", "on"].includes(lower)) return true;
+    if (["0", "false", "no", "off", "disabled"].includes(lower)) return false;
+    return undefined;
+  };
+
+  const parseNumEnv = (val) => {
+    if (val === undefined || val === "") return undefined;
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+  };
+
+  const allowTools =
+    cli.allowTools !== undefined
+      ? mergeLists(cli.allowTools)
+      : Array.isArray(profile?.allowTools)
+        ? mergeLists(profile.allowTools)
+        : mergeLists(userConfig.allowTools);
+
+  const denyCommandPatterns = mergeLists(
+    userConfig.denyCommandPatterns,
+    profile?.denyCommandPatterns,
+    cli.denyCommandPatterns
+  );
+  validateCommandPatterns(denyCommandPatterns);
+
+  return {
+    ligongPaths: paths,
+    configFile,
+    profileName,
+    profile,
+    profiles,
+    engine: pick(cli.engine, env.ZCODE_LIGONG_ENGINE, profile?.engine, userConfig.engine, null),
+    builtinConfig: pick(
+      cli.builtinConfig,
+      env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE,
+      profile?.builtinConfig,
+      userConfig.builtinConfig,
+      null
+    ),
+    model: pick(cli.model, env.ZCODE_LIGONG_MODEL, profile?.model, userConfig.model, null),
+    reasoningLevel: pick(
+      cli.reasoning,
+      env.ZCODE_LIGONG_REASONING,
+      profile?.reasoningLevel,
+      userConfig.reasoningLevel,
+      null
+    ),
+    mode: pick(cli.mode, env.ZCODE_LIGONG_MODE, profile?.mode, userConfig.mode, DEFAULT_CONFIG.mode),
+    output: pick(cli.output, env.ZCODE_LIGONG_OUTPUT, profile?.output, userConfig.output, DEFAULT_CONFIG.output),
+    timeoutSec: pick(
+      cli.timeout,
+      parseNumEnv(env.ZCODE_LIGONG_TIMEOUT),
+      profile?.timeoutSec,
+      userConfig.timeoutSec,
+      DEFAULT_CONFIG.timeoutSec
+    ),
+    shareDb: pick(
+      cli.shareDb,
+      parseBoolEnv(env.ZCODE_LIGONG_SHARE_DB),
+      profile?.shareDb,
+      userConfig.shareDb,
+      DEFAULT_CONFIG.shareDb
+    ),
+    lock: pick(
+      cli.lock,
+      parseBoolEnv(env.ZCODE_LIGONG_LOCK),
+      profile?.lock,
+      userConfig.lock,
+      DEFAULT_CONFIG.lock
+    ),
+    trustProjectConfig: pick(
+      cli.trustProjectConfig,
+      parseBoolEnv(env.ZCODE_LIGONG_TRUST_PROJECT_CONFIG),
+      profile?.trustProjectConfig,
+      userConfig.trustProjectConfig,
+      DEFAULT_CONFIG.trustProjectConfig
+    ),
+    allowTools,
+    denyTools: mergeLists(userConfig.denyTools, profile?.denyTools, cli.denyTools),
+    denyCommandPatterns,
+    nativeSearchEnhancementsEnabled: pick(
+      cli.nativeSearch,
+      undefined,
+      profile?.nativeSearchEnhancementsEnabled,
+      userConfig.nativeSearchEnhancementsEnabled,
+      false
+    ),
+    systemHint: pick(cli.systemHint, undefined, profile?.systemHint, userConfig.systemHint, null),
+  };
+}

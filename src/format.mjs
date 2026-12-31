@@ -1,0 +1,48 @@
+export function createOutputWriter({ output = "text", showThinking = false, stream = process.stdout }) {
+  return {
+    onEvent(ev) {
+      if (output === "jsonl") {
+        stream.write(JSON.stringify(ev) + "\n");
+      } else if (output === "text" && showThinking && ev.type === "thinking") {
+        process.stderr.write(ev.delta ?? "");
+      }
+    },
+    writeFinal(result) {
+      if (output === "jsonl") {
+
+        return;
+      }
+      if (output === "json") {
+        stream.write(JSON.stringify(result, null, 2) + "\n");
+        return;
+      }
+
+      if (result.ok) {
+        const text = result.response ?? "";
+        stream.write(text + (text.endsWith("\n") ? "" : "\n"));
+      } else {
+        process.stderr.write(`[${result.error?.code || "ERROR"}] ${result.error?.message || "Unknown error"}\n`);
+        if (result.error?.hint) {
+          process.stderr.write(`Hint: ${result.error.hint}\n`);
+        }
+      }
+    },
+  };
+}
+
+export function formatErrorHint(error) {
+  const msg = String(error?.message || "");
+  if (/Reasoning level is required/i.test(msg)) {
+    return "Pass --reasoning <disabled|low|medium|high|max> or append #<level> to --model.";
+  }
+  if (/Built-in Provider Config/i.test(msg)) {
+    return "Pass --builtin-config <path-to-zcode-builtin.json> or run `zcode-ligong doctor`.";
+  }
+  if (/1113|余额不足|quota/i.test(msg)) {
+    return "Selected provider reported insufficient quota. Check your model selection with --model <provider>/<model>#<reasoning>.";
+  }
+  if (/PROJECT_CONFIG_REFUSED/i.test(String(error?.code || ""))) {
+    return "Target repo contains zcode.json or .zcode/config.json. Pass --trust-project-config only for trusted repos.";
+  }
+  return null;
+}

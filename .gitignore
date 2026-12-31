@@ -1,0 +1,13 @@
+node_modules/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+traces/
+db/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+config.local.json

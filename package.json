@@ -1,0 +1,31 @@
+{
+  "name": "zcode-ligong",
+  "version": "0.1.0",
+  "description": "Headless agent-oriented CLI wrapper for ZCode with isolated sessions, thinking & tool-call auditing, permission guards, and pi-compatible JSONL output.",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "bin": {
+    "zcode-ligong": "./bin/zcode-ligong.mjs",
+    "zcl": "./bin/zcode-ligong.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "lint": "node ./scripts/lint.mjs",
+    "mutate": "node ./scripts/mutate.mjs",
+    "check": "npm run lint && npm test && npm run mutate",
+    "doctor": "node ./bin/zcode-ligong.mjs doctor"
+  },
+  "keywords": [
+    "zcode",
+    "cli",
+    "headless",
+    "coding-agent",
+    "subagent",
+    "jsonl",
+    "audit",
+    "reasoning"
+  ]
+}
