@@ -58,6 +58,10 @@ sequenceDiagram
 | `tool_start` | `callId`, `name`, `input` | 工具调用开始与入参 |
 | `tool_end` | `callId`, `name`, `output`, `status`, `durationMs` | 工具调用结束、出参与耗时 |
 | `permission` | `toolName`, `decision`, `reason` | 权限引擎裁决记录 |
+| `json_repair` | `sessionId`, `reason` | `--expect-json` / `--json-schema` 校验失败触发自动修复回合 |
+| `retry` | `attempt`, `maxRetries`, `delayMs`, `previousCode` | `--retries` 瞬态错误指数退避重试 |
+| `diff_audit` | `baseCommit`, `changedFiles`, `untrackedFiles`, `deniedFiles`, `outOfScopeFiles` | 回合结束后的工作区越界文件审计 |
+| `gate` | `command`, `exitCode`, `durationMs`, `timedOut`, `stdoutTail`, `stderrTail` | `--gate` 验收命令执行结果 |
 | `turn_end` | `sessionId`, `stopReason`, `response`, `reasoning`, `toolCalls`, `permissionDecisions`, `usage`, `durationMs`, `traceFile` | 回合成功结束与汇总 |
 | `error` | `code`, `message`, `hint`, `sessionId?`, `durationMs?` | 结构化错误与修复建议 |
 

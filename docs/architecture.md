@@ -55,8 +55,9 @@ flowchart TD
 
 | 模块 | 职责 |
 | --- | --- |
-| `bin/zcode-ligong.mjs` | 可执行入口，仅委托给 `src/cli.mjs` 并设置退出码 |
-| `src/cli.mjs` | 参数解析、`--detach` 旗标安全剥离与子命令分发（`trace` 拆分为独立 handler） |
+| `bin/zcode-ligong.mjs` | 零静态导入可执行入口：`-v`/`-h`/无参数直接早退，其余动态加载 `src/cli.mjs` |
+| `src/cli-help.mjs` | 零依赖常量模块（`APP_NAME`、`APP_VERSION`、`HELP_TEXT`、`MAX_TIMEOUT_SEC`） |
+| `src/cli.mjs` | 参数解析、`--detach` 旗标安全剥离与按子命令动态 `import()` 懒加载分发 |
 | `src/runner.mjs` | 阶段化编排：`prepareRunContext` → `resolveBaselineCommit` → `executeTurnWithJsonRepair` → `runPostTurnChecks`（diff 审计、成本熔断、gate）→ 清理 |
 | `src/mcp.mjs` | 可选辅助 stdio MCP 服务（基于 `shared/jsonrpc-stdio.mjs`） |
 | `src/acp.mjs` | 可选辅助 stdio ACP v1 桥（基于 `shared/jsonrpc-stdio.mjs`，支持 `AbortController` 真取消） |
@@ -91,6 +92,7 @@ flowchart TD
 | `src/shared/process.mjs` | 统一 `isPidAlive`、`sleepSync` 与跨平台进程树终止 |
 | `src/shared/redact.mjs` | 统一敏感信息与凭据正则脱敏 |
 | `src/shared/jsonrpc-stdio.mjs` | 通用 stdio JSON-RPC 2.0 传输层（行解析、串行队列、错误处理、预解析钩子） |
+| `src/shared/json-schema.mjs` | 零依赖 JSON Schema 子集校验器（带 ReDoS 防护、步数预算、大小与符号链接限制） |
 
 ### 可选 Rust 辅助组件 (`crates/zcl-core/`)
 
@@ -115,7 +117,7 @@ flowchart TD
 
 ## 静态分析与测试体系
 
-- **静态分析 (`scripts/lint.mjs` + `eslint.config.mjs`)**：零依赖检查语法、`eval`/`new Function`/`var`/shell 拼接、硬编码用户路径、疑似密钥、代码注释政策与 LF 行尾。
+- **静态分析 (`scripts/lint.mjs` + `eslint.config.mjs`)**：零依赖检查语法、`eval`/`new Function`/`var`/shell 拼接、硬编码用户路径、疑似密钥、代码注释政策、LF 行尾，以及仓库硬不变量（版本号同步、`bin/zcode-ligong.mjs` 禁止静态导入、`src/cli-help.mjs` 零导入、`MAX_TIMEOUT_SEC` 派生校验、`test/*.test.mjs` 全量注册、JS/Rust cache-read token 键名一致性）。
 - **单元测试与集成测试 (`test/*.test.mjs` + `test/mock-app-server.mjs`)**：完全离线验证协议交互、取消语义、权限裁决、隔离环境变量、死锁清理、脱敏、工作树审计、后台任务、成本导出、MCP/ACP 桥与 CLI 行为。
 - **变异测试 (`scripts/mutate.mjs`)**：在临时副本目录中对核心模块与共享原语注入语义变异体并运行测试套件，度量真实杀伤率。
 - **CI (`.github/workflows/ci.yml`)**：在 Ubuntu、macOS 与 Windows、Node 18/20/22 矩阵下自动执行 `lint`、`test`（含 Rust 与纯 JS 回退）与 `mutate`。

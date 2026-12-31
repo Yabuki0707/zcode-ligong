@@ -55,18 +55,18 @@
 
 ### 开销与速度实测
 
-**零运行时依赖**：冷启动比 `openclaw/acpx` 快 **3.9×**，ACP 握手比 `william0wang/zcode-acp` 快 **5.2×**、内存省 **74%**。
+**零运行时依赖，同类最快 CLI 冷启动**：冷启动比 `william0wang/zcode-acp` 快 **1.3×**、比 `openclaw/acpx` 快 **5.5×**、比原生 `zcode.cjs` 快 **14.9×**；ACP 握手比 `zcode-acp` 快 **5.2×**、内存省 **74%**。
 
 | 项目 | 运行时生产依赖 | CLI 冷启动 (`--help`) | ACP 握手 / 内存 |
 | --- | :---: | :---: | :---: |
-| **`zcode-ligong`** | **0** | **211 ms** | **201 ms / 49.9 MB** |
-| `openclaw/acpx` (3,596★) | 76 包 / 36.7 MB | 830 ms (慢 3.9×) | —（仅客户端） |
-| `william0wang/zcode-acp` (128★) | 16 包 / 10.9 MB | 197 ms\* | 1,043 ms (慢 5.2×) / 190.8 MB (3.8×) |
-| `zcode.cjs`（原生引擎 `0.18.4`） | 0 | 2,252 ms (慢 10.7×) | — |
+| **`zcode-ligong`** | **0** | **151 ms** | **201 ms / 49.9 MB** |
+| `william0wang/zcode-acp` (128★) | 16 包 / 10.9 MB | 197 ms (慢 1.3×)\* | 1,043 ms (慢 5.2×) / 190.8 MB (3.8×) |
+| `openclaw/acpx` (3,596★) | 76 包 / 36.7 MB | 830 ms (慢 5.5×) | —（仅客户端） |
+| `zcode.cjs`（原生引擎 `0.18.4`） | 0 | 2,252 ms (慢 14.9×) | — |
 
-<sub>\* `zcode-acp --help` 仅输出帮助文本；启动 ACP 服务时会加载完整依赖。</sub>
+<sub>\* `zcode-acp --help` 仅输出帮助文本；启动 ACP 服务时会加载完整依赖。`zcode-ligong` 常见本地查询命令（`trace list` 167 ms / `jobs list` 170 ms / `config path` 179 ms）同样低于 197 ms。</sub>
 
-完整数据（含 Python 同类项目、Windows 兼容性与大轨迹 Rust 分流阈值）见 **[docs/benchmarks.md](docs/benchmarks.md)**。
+完整数据（含 Python 同类项目、Rust 入口探路未采用实测、Windows 兼容性与大轨迹 Rust 分流阈值）见 **[docs/benchmarks.md](docs/benchmarks.md)**。
 
 ---
 
@@ -102,7 +102,7 @@ zcode-ligong models
 ```
 
 ```text
-zcode-ligong 1.0.1 (node v20.x, win32)
+zcode-ligong 1.1.0 (node v20.x, win32)
 [OK] engine: C:\...\ZCode\resources\glm\zcode.cjs
 [OK] builtin-config: C:\...\ZCode\resources\config\provider\zcode-builtin.json
 [OK] provider-config: C:\...\.zcode\v2\provider_config.json
@@ -135,10 +135,11 @@ zcode-ligong -p "修复 parser.ts 的空指针并跑测试" \
 # 挂载任意自定义 .cjs 内核（不改主 zcode.cjs）
 zcode-ligong -p "打个招呼" --engine "/path/to/custom-zcode.cjs"
 
-# 续接上一轮对话
+# 续接上一轮对话（也可直接用 --resume-last 续接最近会话，按 --slot 隔离）
 zcode-ligong -p "把你刚才说的第二点落地成补丁" --resume sess_xxxxxxxx
+zcode-ligong -p "继续检查边界条件" --resume-last --slot worker-1
 
-# 安全并行槽位 + 隔离 git worktree + 事后 diff 越界审计 + 验证命令 + 熔断
+# 安全并行槽位 + 隔离 git worktree + 事后 diff 越界审计 + 验证命令 + Schema 校验 + 重试熔断
 zcode-ligong -p "修复 parser.ts 的空指针" \
   --slot worker-1 \
   --worktree \
@@ -147,13 +148,19 @@ zcode-ligong -p "修复 parser.ts 的空指针" \
   --max-tokens 60000 \
   --allow-paths "src/**" \
   --deny-paths ".env,**/*.key" \
-  --expect-json
+  --json-schema ./result.schema.json \
+  --retries 2
+
+# 审查并合并托管 worktree 分支（仅允许 zcl/* 分支，且要求当前工作区干净）
+zcode-ligong worktree diff zcl/worker-1-xxxx --stat
+zcode-ligong worktree apply zcl/worker-1-xxxx --delete-branch
 ```
 
 ### 运行时检查与本地评测集
 
 - `zcode-ligong doctor` 会检查引擎是否依赖 Node.js ≥ 22.16（`DatabaseSync#isTransaction` / `node:sea`）、环境变量代理与 Windows 系统代理、以及 `NODE_EXTRA_CA_CERTS` 证书配置；可通过 `--node` 或 `ZCODE_NODE` 指定引擎运行时。
-- [bench/](bench/README.md) 提供了 12 个可复现的小任务（分析、修 Bug、重构、边界检查）和离线校验脚本。运行 `node ./bench/run.mjs --dry-run` 可预览计划；仓库内暂未写入真实模型跑分结果。
+- [bench/](bench/README.md) 提供了 12 个可复现的小任务（分析、修 Bug、重构、边界检查）和离线校验脚本。运行 `node ./bench/run.mjs --dry-run` 可预览计划。
+- **真实引擎实战验证（2026-12-31）**：使用本机 ZCode `0.18.4` + `magpie/cherry-plus/deepseek-v4.1-flash-1214#max` 实跑 `bench/tasks.json` 全部 5 道 `bugfix-*` 修复题（`--max-tokens 200000 --timeout 180`），结果 **5/5 通过校验（`passRate=100%`）、0 越界修改、平均耗时 25.5 s**（其中 3 题正常退出 `0`，2 题在完成修复后的收尾回合被 `MAX_TOKENS_EXCEEDED` 退出 `3` 精准熔断）；过程中还定位并修复了 `src/protocol.mjs` 对 ZCode `0.18.4` `.strict()` 权限/用户输入 Schema 的兼容 bug。完整记录与 `datacurve-ai/deep-swe` 门禁说明见 [docs/benchmarks.md](docs/benchmarks.md#8-真实引擎端到端实测5-道-bugfix--实战验证2026-12-31)。
 
 ---
 
@@ -209,6 +216,8 @@ zcode-ligong trace show <sessionId> --tools-only --json
 | `ZCODE_LIGONG_MODE` | 默认权限模式（`plan` / `build` / `edit` / `guarded` / `yolo`） |
 | `ZCODE_LIGONG_PROFILE` | 默认预设 Profile |
 | `ZCODE_LIGONG_TIMEOUT` | 单回合超时秒数（默认 `300`） |
+| `ZCODE_LIGONG_JSON_SCHEMA` | 输出 JSON Schema 校验文件路径（隐含 `--expect-json`） |
+| `ZCODE_LIGONG_RETRIES` | 瞬态错误指数退避重试次数（`0`–`10`，默认 `0`） |
 | `ZCODE_LIGONG_SHARE_DB` | 设为 `1` 切回主 `~/.zcode/cli/db/db.sqlite` |
 | `ZCODE_LIGONG_LOCK` | 设为 `0` 关闭并发文件锁 |
 | `ZCODE_LIGONG_TRUST_PROJECT_CONFIG` | 设为 `1` 放行含 `zcode.json` / `.zcode/config.json` 的仓库 |
@@ -217,6 +226,7 @@ zcode-ligong trace show <sessionId> --tools-only --json
 | --- | --- |
 | `0` | 回合成功完成 |
 | `1` | 运行时错误、模型报错、超时、`INVALID_JSON_OUTPUT` 或参数错误 |
+| `124` | `jobs wait` 等待后台任务超时 |
 | `2` | 前置安全拦截（缺引擎/配置、或项目配置 fail-closed 拒跑） |
 | `3` | 硬护栏熔断（超过 `--max-tool-calls`、`--max-tokens` 或 `--max-cost-usd`） |
 
@@ -236,10 +246,12 @@ npm run check    # 一键全跑
 
 ---
 
-## 后台任务、附件与协议适配说明
+## 会话管理、后台任务、附件与协议适配
 
-- **后台任务与队列**：支持 `--detach` 后台运行，配合 `zcode-ligong jobs list / status / logs / cancel` 查询与终止；支持 `--delivery auto|startNow|queue|guide` 控制回合投递方式。
-- **附件与会话协议**：支持 `--attach <file>` 校验并附加图片/PDF/文本文件元数据；协议层已封装 `session/fork` 与 `session/compact`（需目标 ZCode 版本支持）。
+- **会话管理与引擎直查**：除本地轨迹外，支持 `sessions list --source engine` 查询引擎会话库、`sessions usage <sessionId>` 核对官方 token 用量、`sessions fork <sessionId>` 从检查点分叉、`sessions compact <sessionId>` 压缩上下文（可选 `--instructions`），以及 `sessions cancel-task <sessionId> <taskId>` 取消引擎内后台任务。
+- **后台任务与队列**：支持 `--detach` 后台运行，配合 `zcode-ligong jobs list / status / logs / wait / cancel / clean` 全周期管理（`wait` 超时返回退出码 `124`，`clean` 跳过运行中任务并支持 `--older-than` 与 `--dry-run`）；支持 `--delivery auto|startNow|queue|guide` 控制回合投递方式。
+- **结构化校验与重试**：`--expect-json` 检查合法 JSON 并自动修复一轮，`--json-schema <file>` 进一步按零依赖 JSON Schema 子集校验（内置 ReDoS 与步数预算防护）；`--retries <n>` 仅对未产生写入副作用的瞬态错误做指数退避重试。
+- **附件支持**：支持 `--attach <file>` 校验并附加图片/PDF/文本文件元数据（拒绝符号链接并限制数量与大小）。
 - **离线成本与 OTLP 导出**：不内置虚构模型价格，未配置价格表时诚实标记 `unpriced`；传入 `--pricing <file>` 后可估算成本、配合 `--max-cost-usd` 熔断，或通过 `trace export --format otel` 导出 OTLP JSON。
 - **Agent 集成包（推荐）**：见 [integrations/README.md](integrations/README.md)，包含即插即用的 [SKILL.md](integrations/zcode-ligong/SKILL.md) 与多代理工作流模板（`auto-review.md`、`parallel-explore.md`）。
 - **预编译 `zcl-core` 二进制（可选，不下载也能正常使用）**：主程序推荐直接通过 `git clone` + `npm link` 安装。GitHub Releases 仅包含可选的 Rust 辅助二进制（Windows / Linux / macOS 及 `SHA256SUMS.txt`），适合不想本地安装 Rust 工具链、且需要 Windows 进程树清理或大量历史 trace 并行检索的场景；下载后设置绝对路径 `ZCODE_LIGONG_NATIVE_BIN` 即可启用。

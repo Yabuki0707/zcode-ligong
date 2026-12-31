@@ -46,19 +46,21 @@
 
 ## 3. CLI 冷启动耗时（`--version` / `--help`）
 
+`v1.1.0` 已改为 `bin/zcode-ligong.mjs` 入口早退 + `src/cli.mjs` 按子命令动态 `import()` 懒加载；下表更新了 `zcode-ligong` 的复测数据（同机 2026-12-31，预热 2 次 + 采样 15 次），对照项目数据沿用同日同方法实测：
+
 | 命令 | 采样次数 | 中位数 (ms) | 最小值 (ms) | P95 (ms) | 相对 `zcode-ligong --help` |
 | --- | :---: | :---: | :---: | :---: | :---: |
-| `zcode-acp --help` | 15 | **197.47** | 184.17 | 260.61 | 0.94× |
-| `zcode-ligong --help` | 15 | **211.11** | 167.91 | 242.36 | 1.00× |
-| `zcode-ligong --version` | 15 | **218.75** | 179.75 | 239.81 | 1.04× |
-| `zcode-open-bridge agent-help --help` | 15 | 462.45 | 414.48 | 482.73 | 2.19× |
-| `ZCode-supervisor --help` | 15 | 541.84 | 487.41 | 593.05 | 2.57× |
-| `acpx --version` | 15 | 795.69 | 769.99 | 848.84 | 3.77× |
-| `acpx --help` | 15 | 829.74 | 798.33 | 916.67 | 3.93× |
-| `zcode.cjs --help`（原生底座） | 5 | **2,251.97** | 2,174.14 | 2,350.36 | 10.67× |
-| `zcode.cjs --version`（原生底座） | 5 | **2,384.66** | 2,231.96 | 2,397.48 | 11.30× |
+| **`zcode-ligong --help`（`v1.1.0`）** | 15 | **150.88** | **121.75** | 232.04 | **1.00×** |
+| **`zcode-ligong --version`（`v1.1.0`）** | 15 | **169.39** | 122.62 | **196.91** | 1.12× |
+| `zcode-acp --help` | 15 | 197.47 | 184.17 | 260.61 | 1.31× |
+| `zcode-open-bridge agent-help --help` | 15 | 462.45 | 414.48 | 482.73 | 3.06× |
+| `ZCode-supervisor --help` | 15 | 541.84 | 487.41 | 593.05 | 3.59× |
+| `acpx --version` | 15 | 795.69 | 769.99 | 848.84 | 5.27× |
+| `acpx --help` | 15 | 829.74 | 798.33 | 916.67 | 5.50× |
+| `zcode.cjs --help`（原生底座） | 5 | 2,251.97 | 2,174.14 | 2,350.36 | 14.93× |
+| `zcode.cjs --version`（原生底座） | 5 | 2,384.66 | 2,231.96 | 2,397.48 | 15.81× |
 
-原生 `zcode.cjs`（`0.18.4`，`15.49 MB`）单次启动就需要 2.25～2.38 秒；`zcode-ligong` 自身冷启动约 0.21 秒，不到引擎冷启动的 1/10。
+同批复测中，懒加载后的常见本地子命令中位数：`trace list --json` **166.83 ms**、`jobs list --json` **170.49 ms**、`config path` **178.83 ms**（均低于 `zcode-acp --help` 的 `197.47 ms`）。原生 `zcode.cjs`（`0.18.4`，`15.49 MB`）单次启动需要 2.25～2.38 秒；`zcode-ligong` 自身冷启动约 0.15 秒，不到引擎冷启动的 1/14。
 
 ---
 
@@ -102,8 +104,56 @@
 
 ---
 
-## 7. 测量边界
+## 7. 已评估但未采用的方案：Rust CLI 入口（2026-12-31）
 
-- 以上数据仅覆盖**封装层本地开销**，不包含大模型推理延迟、API 网络波动或上游限流时间。
+在独立临时分支 `feat/rust-cli-entry` 上验证了零依赖极薄 Rust 启动器 `zcl-fast`（`opt-level = 3`, `lto = "thin"`, `strip = "symbols"`，产物 `232 KB` / `237,568 B`，release 编译 `3.77s`）：直接响应 `--version` / `--help` / 无参数调用，其余子命令转发给 `node bin/zcode-ligong.mjs`。
+
+同方法采样（预热 2 次 + 连续 15 次，Windows 11 x64，Node `v24.14.0`，`rustc 1.99.0`）：
+
+| 命令 | 中位数 (ms) | 最小值 (ms) | P95 (ms) | 均值 (ms) | 相对纯 JS 基线 |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| `node -e ""`（空 Node 底噪） | 129.52 | 117.26 | 260.81 | 140.65 | 运行时下限 |
+| `node bin/zcode-ligong.mjs --version` | 165.52 | 145.27 | 265.44 | 175.17 | 1.00× |
+| `zcl-fast.exe --version` | **31.59** | 26.45 | 109.87 | 36.56 | **5.24× 更快（−133.93 ms）** |
+| `node bin/zcode-ligong.mjs --help` | 148.86 | 137.62 | 154.64 | 147.95 | 1.00× |
+| `zcl-fast.exe --help` | **34.72** | 25.87 | 52.16 | 34.57 | **4.29× 更快（−114.14 ms）** |
+| `node bin/zcode-ligong.mjs config path` | **158.47** | 142.97 | 188.68 | 161.55 | 1.00× |
+| `zcl-fast.exe config path` | 181.75 | 157.97 | 270.98 | 196.38 | **0.87× 更慢（+23.28 ms / +14.7%）** |
+
+**结论（2026-12-31）：未合并并已删除临时分支 `feat/rust-cli-entry`。**
+
+- **收益局限**：只加快了 `--version` / `--help` 这类极少使用的早退命令；对所有真实命令（`config` / `trace` / `jobs` / `doctor` / `run`）反而多了一层子进程转发开销（中位数 **+23.28 ms**，P95 **+82.3 ms**）。
+- **分发与维护成本**：需要在多平台分发预编译二进制，并额外维护版本号与 `HELP_TEXT` 同步，破坏纯 ESM 零依赖入口的简洁性。
+- **替代方案**：采用纯 JS 入口早退（`bin/zcode-ligong.mjs` 不静态导入业务模块）+ `src/cli.mjs` 按子命令动态 `import()` 懒加载，将 `src/cli.mjs` 模块导入耗时从 `25.68 ms` 压至 `6.37 ms`，并把 `--help` 中位数从 `211.11 ms` 降至 **`150.88 ms`**（零副作用且不拖慢任何真实命令）。Rust 仅保留在 `zcl-core` 真正擅长的场景（>8 MB 轨迹流式分析与进程监管）。
+
+---
+
+## 8. 真实引擎端到端实测：5 道 `bugfix-*` 实战验证（2026-12-31）
+
+> **数据集说明**：公开 `datacurve-ai/deep-swe`（113 题，Harbor 格式）在 GitHub 与 Hugging Face 均需申请门禁授权，且评测环境依赖 Linux Docker + `pier`。因此本次改用本仓库自带 `bench/tasks.json` 中的全部 5 道 `bugfix-*` 修复题，在 Windows 11 本机直接调用真实 ZCode `0.18.4` 引擎与 `magpie/cherry-plus/deepseek-v4.1-flash-1214#max` 模型做端到端实战验证。
+
+### 运行结果（`--max-tokens 200000 --timeout 180`）
+
+| 任务 ID | 退出码 | 校验 | 作用域 | 熔断 | 工具调用 | Tokens（in / out） | 耗时 (ms) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `bugfix-off-by-one` | `0` | PASS | OK | — | 4 | `163,427 / 3,981` | `29,568` |
+| `bugfix-async-race` | `3` | PASS | OK | `MAX_TOKENS_EXCEEDED`（`209,252 > 200,000`） | 5 | `206,339 / 2,913` | `28,231` |
+| `bugfix-semver-sort` | `3` | PASS | OK | `MAX_TOKENS_EXCEEDED`（`204,533 > 200,000`） | 4 | `202,356 / 2,177` | `20,951` |
+| `bugfix-csv-parser` | `0` | PASS | OK | — | 4 | `163,097 / 3,884` | `28,508` |
+| `bugfix-path-traversal` | `0` | PASS | OK | — | 4 | `159,848 / 1,959` | `20,080` |
+
+汇总：`total=5`，`completed=3`，**`verifiedPassed=5`（`passRate=100%`）**，`outOfScopeCount=0`，`breakerTriggered=2`，平均耗时 **`25,468 ms`**；总用量 `in=895,067` / `out=14,914` / `cacheRead=676,992`（缓存命中率 **`75.6%`**）。其中两道题在写入正确修复后的收尾回合跨过 `200,000` token 上限，被护栏按预期以退出码 `3` 熔断（且改码已通过校验、零越界修改）。
+
+### 实战捕获的两个关键事实
+
+1. **ZCode `0.18.4` 基础提示词开销约为 `27.5k` input tokens / 回合**：首次按 `bench/tasks.json` 默认 `--max-tokens 24000` 运行时，5/5 任务在 6.9～12.4 秒内即触发 `MAX_TOKENS_EXCEEDED`（首回合 `inputTokens` 为 `27,498`～`27,551`，`outOfScopeCount=0`）。真实调用时建议将 `--max-tokens` 设在 `200000` 以上（按 4～5 次工具调用估算）。
+2. **修复了 `src/protocol.mjs` 与 ZCode `0.18.4` `.strict()` Zod 校验的兼容 bug**：首次放宽至 `200000` 跑时，0/5 通过（4 次 `TURN_TIMEOUT`、1 次 `MAX_TOKENS_EXCEEDED`）。排查轨迹发现 `interaction/requestPermission` 与 `interaction/requestUserInput` 的旧版多余字段（`approved` / `cancelled`）被 ZCode `0.18.4` 的 `.strict()` Schema 拒绝，导致 `Edit` / `Write` / `Bash` 全部被静默拒权。现已收紧为严格契约载荷（`{ decision, reason }` 与 `{ action: "cancel", reason }`），并在 `test/guardrails.test.mjs`、`test/core.test.mjs` 补齐防回归断言。
+
+---
+
+## 9. 测量边界
+
+- **第 1～7 节**仅覆盖**封装层本地开销**，不包含大模型推理延迟、API 网络波动或上游限流时间。
+- **第 8 节**为真实 ZCode `0.18.4` + `deepseek-v4.1-flash-1214#max` 端到端冒烟与护栏实测，主要验证协议权限桥接、作用域校验、熔断器与真实任务可用性；不同模型/提示词开销差异较大，不能直接代表封装层本身的速度或跨模型横评排名。
 - 实测中不同平台的进程启动开销差异明显（Windows 下 Node/Python 与子进程创建耗时高于 Linux），但相对依赖体积、内存比例与大语料加速趋势具有参考价值。
 - 如需比较真实任务中的模型端到端耗时、token 和护栏拦截情况，请使用 [bench/](../bench/README.md) 在你自己的模型与额度下运行。

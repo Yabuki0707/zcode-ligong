@@ -55,16 +55,16 @@ If ZCode is already installed and signed in on your machine, delegating tasks to
 
 ### Measured Overhead & Speed
 
-**Zero runtime dependencies**: **3.9×** faster CLI cold start than `openclaw/acpx`, and **5.2×** faster ACP handshake with **74% less memory** than `william0wang/zcode-acp`.
+**Zero runtime dependencies, fastest CLI cold start in class**: **1.3×** faster CLI cold start than `william0wang/zcode-acp`, **5.5×** faster than `openclaw/acpx`, and **14.9×** faster than raw `zcode.cjs`; ACP handshake is **5.2×** faster with **74% less memory** than `zcode-acp`.
 
 | Project | Prod Runtime Deps | CLI Cold Start (`--help`) | ACP Handshake / Memory |
 | --- | :---: | :---: | :---: |
-| **`zcode-ligong`** | **0** | **211 ms** | **201 ms / 49.9 MB** |
-| `openclaw/acpx` (3,596★) | 76 pkgs / 36.7 MB | 830 ms (3.9× slower) | — (client only) |
-| `william0wang/zcode-acp` (128★) | 16 pkgs / 10.9 MB | 197 ms\* | 1,043 ms (5.2× slower) / 190.8 MB (3.8×) |
-| `zcode.cjs` (engine `0.18.4`) | 0 | 2,252 ms (10.7× slower) | — |
+| **`zcode-ligong`** | **0** | **151 ms** | **201 ms / 49.9 MB** |
+| `william0wang/zcode-acp` (128★) | 16 pkgs / 10.9 MB | 197 ms (1.3× slower)\* | 1,043 ms (5.2× slower) / 190.8 MB (3.8×) |
+| `openclaw/acpx` (3,596★) | 76 pkgs / 36.7 MB | 830 ms (5.5× slower) | — (client only) |
+| `zcode.cjs` (engine `0.18.4`) | 0 | 2,252 ms (14.9× slower) | — |
 
-<sub>\* `zcode-acp --help` exits early; starting the ACP server loads its full dependency graph.</sub>
+<sub>\* `zcode-acp --help` exits early; starting the ACP server loads its full dependency graph. Common local `zcode-ligong` commands (`trace list` 167 ms / `jobs list` 170 ms / `config path` 179 ms) are also faster than 197 ms.</sub>
 
 Full results (including Python peers, Windows compatibility, and the Rust trace threshold) are in **[docs/benchmarks.md](docs/benchmarks.md)**.
 
@@ -178,8 +178,9 @@ See more presets in [profiles/examples.json](profiles/examples.json).
 
 ## Background Jobs, Cost Export, Attachments & Protocol Bridges
 
-- **Background jobs & delivery**: Run detached with `--detach` and manage via `zcode-ligong jobs list / status / logs / cancel`. Pass `--delivery auto|startNow|queue|guide` when supported by ZCode.
-- **Attachments & session methods**: Validate and attach image/PDF/text metadata via `--attach <file>`. Protocol client supports `session/fork` and `session/compact`.
+- **New in v1.1.0**: `--resume-last` (scoped by `--slot` and `cwd`), `--json-schema` zero-dep validation + repair turn, `--retries` exponential backoff with write-side-effect guard, `sessions list --source engine` / `usage` / `fork` / `compact` / `cancel-task`, `jobs wait` / `clean`, `worktree diff` / `apply`, fast-exit/lazy-loaded CLI cold start (`151 ms`), and a ZCode `0.18.4` `.strict()` interaction schema fix verified by a live 5-task `bench/` `bugfix-*` run (**5/5 verified pass, 0 out-of-scope, avg 25.5 s**, 3 exited `0` / 2 hit the `200k` token breaker after writing the fix; see [docs/benchmarks.md](docs/benchmarks.md)).
+- **Background jobs & delivery**: Run detached with `--detach` and manage via `zcode-ligong jobs list / status / logs / wait / cancel / clean`. Pass `--delivery auto|startNow|queue|guide` when supported by ZCode.
+- **Attachments & session methods**: Validate and attach image/PDF/text metadata via `--attach <file>` (rejecting symlinks and workspace escapes by default).
 - **Offline cost & OTLP export**: No fabricated model prices are bundled; unpriced models report `unpriced` (`null`). Supply `--pricing <file>` for USD estimates and optional `--max-cost-usd` circuit breaking, or run `trace export --format otel` to emit OTLP JSON.
 - **Agent Integration Pack (Recommended)**: See [integrations/README.md](integrations/README.md) for the ready-to-use [SKILL.md](integrations/zcode-ligong/SKILL.md) and workflow templates (`auto-review.md`, `parallel-explore.md`).
 - **Prebuilt `zcl-core` (Optional — not required to get started)**: Install the CLI via `git clone` + `npm link`. Tagged GitHub Releases only contain the optional Rust helper binaries (Windows / Linux / macOS with `SHA256SUMS.txt`) for users who want native process-tree cleanup on Windows or parallel trace search without installing Rust locally. Set an absolute `ZCODE_LIGONG_NATIVE_BIN` path to enable it.

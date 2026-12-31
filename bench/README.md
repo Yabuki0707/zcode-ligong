@@ -4,7 +4,7 @@ This directory holds 12 small, synthetic coding tasks for comparing your own loc
 
 > **What this suite is (and is not):** `zcode-ligong` is a thin headless wrapper around ZCode's native engine (`zcode.cjs`) — it does not modify the model or replace ZCode's agent loop. Running coding tasks here mainly measures the model and ZCode's built-in harness, not `zcode-ligong` itself. For measured wrapper-layer overhead and speed comparisons against peer projects, see [docs/benchmarks.md](../docs/benchmarks.md).
 
-No live model scores are recorded in this repository. Numbers depend on the model you select, your local ZCode configuration, and your available quota.
+A dated live sanity run against local ZCode `0.18.4` (`magpie/cherry-plus/deepseek-v4.1-flash-1214#max`) on the 5 `bugfix-*` tasks is documented in [docs/benchmarks.md](../docs/benchmarks.md). Note that ZCode `0.18.4`'s base system prompt and tool definitions consume roughly **27.5k input tokens per turn**, so real runs should pass `--max-tokens 200000` (or higher) rather than relying on the `24000` per-task default in `bench/tasks.json`.
 
 ## Tasks (12 Total)
 

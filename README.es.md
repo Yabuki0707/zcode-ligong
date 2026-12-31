@@ -55,16 +55,16 @@ Si ya tienes ZCode instalado y con sesión iniciada en tu equipo, delegarle tare
 
 ### Sobrecarga y velocidad medidas
 
-**Cero dependencias en runtime**: arranque CLI **3.9×** más rápido que `openclaw/acpx`, y handshake ACP **5.2×** más rápido con **74% menos memoria** que `william0wang/zcode-acp`.
+**Cero dependencias en runtime, el arranque CLI más rápido de su clase**: **1.3×** más rápido que `william0wang/zcode-acp`, **5.5×** más rápido que `openclaw/acpx` y **14.9×** más rápido que `zcode.cjs`; handshake ACP **5.2×** más rápido con **74% menos memoria** que `zcode-acp`.
 
 | Proyecto | Dependencias de prod. | Arranque CLI (`--help`) | Handshake ACP / Memoria |
 | --- | :---: | :---: | :---: |
-| **`zcode-ligong`** | **0** | **211 ms** | **201 ms / 49.9 MB** |
-| `openclaw/acpx` (3,596★) | 76 paq. / 36.7 MB | 830 ms (3.9× más lento) | — (solo cliente) |
-| `william0wang/zcode-acp` (128★) | 16 paq. / 10.9 MB | 197 ms\* | 1,043 ms (5.2× más lento) / 190.8 MB (3.8×) |
-| `zcode.cjs` (motor `0.18.4`) | 0 | 2,252 ms (10.7× más lento) | — |
+| **`zcode-ligong`** | **0** | **151 ms** | **201 ms / 49.9 MB** |
+| `william0wang/zcode-acp` (128★) | 16 paq. / 10.9 MB | 197 ms (1.3× más lento)\* | 1,043 ms (5.2× más lento) / 190.8 MB (3.8×) |
+| `openclaw/acpx` (3,596★) | 76 paq. / 36.7 MB | 830 ms (5.5× más lento) | — (solo cliente) |
+| `zcode.cjs` (motor `0.18.4`) | 0 | 2,252 ms (14.9× más lento) | — |
 
-<sub>\* `zcode-acp --help` sale rápido; iniciar el servidor ACP carga todas sus dependencias.</sub>
+<sub>\* `zcode-acp --help` sale rápido; iniciar el servidor ACP carga todas sus dependencias. `trace list` (167 ms), `jobs list` (170 ms) y `config path` (179 ms) también bajan de 197 ms.</sub>
 
 Resultados completos (incluidos proyectos Python, compatibilidad en Windows y el umbral de Rust) en **[docs/benchmarks.md](docs/benchmarks.md)**.
 
@@ -158,7 +158,8 @@ flowchart LR
 - **Paquete de integración (recomendado)**: consulta [integrations/README.md](integrations/README.md) con [SKILL.md](integrations/zcode-ligong/SKILL.md) y plantillas de flujo de trabajo.
 - **Binarios precompilados `zcl-core` (opcional, no obligatorio)**: la instalación principal recomendada es `git clone` + `npm link`. GitHub Releases solo incluye el binario auxiliar opcional en Rust (Windows / Linux / macOS y `SHA256SUMS.txt`), útil si quieres limpieza nativa de árboles de procesos en Windows o búsqueda paralela de trazas sin instalar Rust; configúralo con la ruta absoluta en `ZCODE_LIGONG_NATIVE_BIN`.
 - **Nota sobre `zcode-ligong mcp` y `zcode-ligong acp` (NO recomendados, solo apoyo auxiliar)**: ambos adaptadores stdio existen únicamente para clientes que requieren MCP o ACP v1 (como `acpx`). Se recomienda invocar CLI + JSONL + `SKILL.md` directamente.
-- **Novedades en v1.0.0**: `git worktree` gestionado / `--gate` / auditoría `diff`, diagnóstico de Node 22.16+/24 (`ZCODE_NODE`), suite `bench/` de 12 tareas, tabla de precios offline y exportación OTLP JSON, trabajos en segundo plano (`--detach` / `jobs`) y validación de adjuntos (`--attach`).
+- **Novedades en v1.1.0**: `--resume-last` (aislado por `--slot` y `cwd`), `--json-schema` con reparación automática, `--retries` con backoff exponencial, `sessions list --source engine` / `usage` / `fork` / `compact` / `cancel-task`, `jobs wait` / `clean`, `worktree diff` / `apply`, arranque CLI rápido (`151 ms`) y corrección del esquema `.strict()` de permisos en ZCode `0.18.4` verificada en vivo con 5 tareas `bugfix-*` (**5/5 PASS, 0 fuera de alcance, promedio 25.5 s**; 3 con salida `0` y 2 frenadas por el límite de `200k` tokens tras escribir el arreglo; ver [docs/benchmarks.md](docs/benchmarks.md)).
+- **Base desde v1.0.0**: `git worktree` gestionado / `--gate` / auditoría `diff`, diagnóstico de Node 22.16+/24 (`ZCODE_NODE`), suite `bench/` de 12 tareas, tabla de precios offline y exportación OTLP JSON, trabajos en segundo plano (`--detach` / `jobs`) y validación de adjuntos (`--attach`, rechazando symlinks y rutas fuera del workspace por defecto).
 
 ## Documentación y calidad
 

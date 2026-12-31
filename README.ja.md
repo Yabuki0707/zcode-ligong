@@ -55,16 +55,16 @@
 
 ### オーバーヘッドと速度の実測
 
-**ランタイム依存ゼロ**：`openclaw/acpx` より CLI 起動が **3.9×** 速く、`william0wang/zcode-acp` より ACP 初期化が **5.2×** 速く、メモリも **74% 少ない**結果です。
+**ランタイム依存ゼロ・同類最速 CLI 起動**：`william0wang/zcode-acp` より CLI 起動が **1.3×**、`openclaw/acpx` より **5.5×**、素の `zcode.cjs` より **14.9×** 高速；ACP 初期化も `zcode-acp` より **5.2×** 速く、メモリは **74% 少ない**結果です。
 
 | プロジェクト | 本番依存 | CLI 起動 (`--help`) | ACP 初期化 / メモリ |
 | --- | :---: | :---: | :---: |
-| **`zcode-ligong`** | **0** | **211 ms** | **201 ms / 49.9 MB** |
-| `openclaw/acpx` (3,596★) | 76 パッケージ / 36.7 MB | 830 ms (3.9× 遅い) | —（クライアント専用） |
-| `william0wang/zcode-acp` (128★) | 16 パッケージ / 10.9 MB | 197 ms\* | 1,043 ms (5.2× 遅い) / 190.8 MB (3.8×) |
-| `zcode.cjs`（本体 `0.18.4`） | 0 | 2,252 ms (10.7× 遅い) | — |
+| **`zcode-ligong`** | **0** | **151 ms** | **201 ms / 49.9 MB** |
+| `william0wang/zcode-acp` (128★) | 16 パッケージ / 10.9 MB | 197 ms (1.3× 遅い)\* | 1,043 ms (5.2× 遅い) / 190.8 MB (3.8×) |
+| `openclaw/acpx` (3,596★) | 76 パッケージ / 36.7 MB | 830 ms (5.5× 遅い) | —（クライアント専用） |
+| `zcode.cjs`（本体 `0.18.4`） | 0 | 2,252 ms (14.9× 遅い) | — |
 
-<sub>\* `zcode-acp --help` は早期終了パスです。ACP サーバー起動時は全依存を読み込みます。</sub>
+<sub>\* `zcode-acp --help` は早期終了パスです。ACP サーバー起動時は全依存を読み込みます。`trace list` (167 ms) / `jobs list` (170 ms) / `config path` (179 ms) も 197 ms を下回ります。</sub>
 
 詳細（Python 実装との比較、Windows 互換性、Rust 切替しきい値）は **[docs/benchmarks.md](docs/benchmarks.md)** を参照してください。
 
@@ -158,7 +158,8 @@ flowchart LR
 - **Agent 連携パック（推奨）**: [integrations/README.md](integrations/README.md) に [SKILL.md](integrations/zcode-ligong/SKILL.md) とワークフローテンプレートを収録しています。
 - **ビルド済み `zcl-core`（任意・ダウンロード不要でも動作）**: 本体の導入は `git clone` + `npm link` を推奨します。GitHub Releases には任意の Rust 補助バイナリ（Windows / Linux / macOS および `SHA256SUMS.txt`）のみが含まれており、Rust を入れずに Windows のプロセスツリー終了や大量トレースの並列検索を使いたい場合のみダウンロードし、`ZCODE_LIGONG_NATIVE_BIN` に絶対パスを指定してください。
 - **`zcode-ligong mcp` / `zcode-ligong acp` について（非推奨・補助用途のみ）**: 最小構成の stdio MCP アダプタ（`zcl mcp`）と ACP v1 ブリッジ（`zcl acp`）は、CLI を直接実行できないクライアント向けの補助サポートのみです。通常は CLI + JSONL + `SKILL.md` の直接呼び出しを推奨します。
-- **v1.0.0 主な追加機能**: 隔離 `git worktree` / `--gate` / `diff` 越境監査、Node 22.16+/24 診断（`ZCODE_NODE`）、12 問の `bench/` 評価スイート、オフライン料金表と OTLP JSON エクスポート、`--detach` / `jobs` 管理、`--attach` 添付ファイル検証。
+- **v1.1.0 主な追加機能**: `--resume-last`（`--slot`・`cwd` 分離）、`--json-schema` 検証＋自動修復、`--retries` 指数退避リトライ、`sessions list --source engine` / `usage` / `fork` / `compact` / `cancel-task`、`jobs wait` / `clean`、`worktree diff` / `apply`、高速コールドスタート（`151 ms`）。ZCode `0.18.4` の `.strict()` 権限スキーマ修正を実機 5 問（`bugfix-*`, `--max-tokens 200000`）で検証済み（**5/5 PASS、越境 0、平均 25.5 秒**；3 問終了コード `0`、2 問は修正後の最終ターンで `200k` 熔断；詳細は [docs/benchmarks.md](docs/benchmarks.md)）。
+- **v1.0.0 からの基盤**: 隔離 `git worktree` / `--gate` / `diff` 越境監査、Node 22.16+/24 診断（`ZCODE_NODE`）、12 問の `bench/` 評価スイート、オフライン料金表と OTLP JSON エクスポート、`--detach` / `jobs` 管理、`--attach` 添付ファイル検証（シンボリックリンク・ワークスペース外参照を既定拒否）。
 
 ## ドキュメント & 品質チェック
 
