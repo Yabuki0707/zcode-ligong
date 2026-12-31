@@ -55,12 +55,14 @@ Si ya tienes ZCode instalado y con sesión iniciada en tu equipo, delegarle tare
 
 ### Sobrecarga y velocidad medidas
 
+**Cero dependencias en runtime**: arranque CLI **3.9×** más rápido que `openclaw/acpx`, y handshake ACP **5.2×** más rápido con **74% menos memoria** que `william0wang/zcode-acp`.
+
 | Proyecto | Dependencias de prod. | Arranque CLI (`--help`) | Handshake ACP / Memoria |
 | --- | :---: | :---: | :---: |
 | **`zcode-ligong`** | **0** | **211 ms** | **201 ms / 49.9 MB** |
-| `openclaw/acpx` (3,596★) | 76 paq. / 36.7 MB | 830 ms | — (solo cliente) |
-| `william0wang/zcode-acp` (128★) | 16 paq. / 10.9 MB | 197 ms\* | 1,043 ms / 190.8 MB |
-| `zcode.cjs` (motor `0.18.4`) | 0 | 2,252 ms | — |
+| `openclaw/acpx` (3,596★) | 76 paq. / 36.7 MB | 830 ms (3.9× más lento) | — (solo cliente) |
+| `william0wang/zcode-acp` (128★) | 16 paq. / 10.9 MB | 197 ms\* | 1,043 ms (5.2× más lento) / 190.8 MB (3.8×) |
+| `zcode.cjs` (motor `0.18.4`) | 0 | 2,252 ms (10.7× más lento) | — |
 
 <sub>\* `zcode-acp --help` sale rápido; iniciar el servidor ACP carga todas sus dependencias.</sub>
 

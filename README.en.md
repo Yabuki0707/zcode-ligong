@@ -55,12 +55,14 @@ If ZCode is already installed and signed in on your machine, delegating tasks to
 
 ### Measured Overhead & Speed
 
+**Zero runtime dependencies**: **3.9×** faster CLI cold start than `openclaw/acpx`, and **5.2×** faster ACP handshake with **74% less memory** than `william0wang/zcode-acp`.
+
 | Project | Prod Runtime Deps | CLI Cold Start (`--help`) | ACP Handshake / Memory |
 | --- | :---: | :---: | :---: |
 | **`zcode-ligong`** | **0** | **211 ms** | **201 ms / 49.9 MB** |
-| `openclaw/acpx` (3,596★) | 76 pkgs / 36.7 MB | 830 ms | — (client only) |
-| `william0wang/zcode-acp` (128★) | 16 pkgs / 10.9 MB | 197 ms\* | 1,043 ms / 190.8 MB |
-| `zcode.cjs` (engine `0.18.4`) | 0 | 2,252 ms | — |
+| `openclaw/acpx` (3,596★) | 76 pkgs / 36.7 MB | 830 ms (3.9× slower) | — (client only) |
+| `william0wang/zcode-acp` (128★) | 16 pkgs / 10.9 MB | 197 ms\* | 1,043 ms (5.2× slower) / 190.8 MB (3.8×) |
+| `zcode.cjs` (engine `0.18.4`) | 0 | 2,252 ms (10.7× slower) | — |
 
 <sub>\* `zcode-acp --help` exits early; starting the ACP server loads its full dependency graph.</sub>
 
