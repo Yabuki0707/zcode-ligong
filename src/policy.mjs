@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { VALID_MODES } from "./constants.mjs";
+import { compileGlob, matchSinglePattern, normalizeMatchPath } from "./shared/glob.mjs";
 
 const PROJECT_CONFIG_CANDIDATES = [
   ["zcode.json"],
@@ -13,15 +14,6 @@ const SHELL_TOOL_RE = /^(?:bash|shell|exec|terminal|powershell|pwsh|cmd|run_comm
 const FILE_TOOL_RE = /^(?:Read|Edit|Write|Glob|Grep|MultiEdit|NotebookEdit)$/i;
 const READ_ONLY_TOOL_RE = /^(?:Read|Glob|Grep|TodoRead|WebSearch|WebFetch|Skill|ToolSearch)$/i;
 const EDIT_TOOL_RE = /^(?:Read|Edit|Write|Glob|Grep|TodoRead|TodoWrite|Skill|ToolSearch)$/i;
-
-function normalizePathText(p) {
-  let s = String(p || "").replace(/\\/g, "/");
-  s = s.replace(/\/{2,}/g, "/");
-  if (s.length > 1 && !/^[A-Za-z]:\/$/.test(s)) {
-    s = s.replace(/\/+$/, "");
-  }
-  return process.platform === "win32" ? s.toLowerCase() : s;
-}
 
 function isAbsolutePathLike(p) {
   return path.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("/");
@@ -74,72 +66,22 @@ function extractRequestPaths(toolName, input) {
   return [...new Set(out)];
 }
 
-function compileGlob(normPat) {
-  let re = "^";
-  let i = 0;
-  while (i < normPat.length) {
-    const c = normPat[i];
-    if (c === "*") {
-      if (normPat[i + 1] === "*") {
-        if (normPat[i + 2] === "/") {
-          re += "(?:.*/)?";
-          i += 3;
-          continue;
-        }
-        re += ".*";
-        i += 2;
-        continue;
-      }
-      re += "[^/]*";
-      i += 1;
-      continue;
-    }
-    if (c === "?") {
-      re += "[^/]";
-      i += 1;
-      continue;
-    }
-    re += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    i += 1;
-  }
-  re += "$";
-  return new RegExp(re, process.platform === "win32" ? "i" : "");
-}
-
-function matchSinglePattern(normTarget, normPat) {
-  if (!normPat) return false;
-  if (!/[*?]/.test(normPat)) {
-    return normTarget === normPat || normTarget.startsWith(normPat + "/");
-  }
-  if (normPat.endsWith("/**")) {
-    const prefix = normPat.slice(0, -3);
-    if (prefix && normTarget === prefix) return true;
-  }
-  const re = compileGlob(normPat);
-  if (re.test(normTarget)) return true;
-  if (normPat.endsWith("/**")) {
-    const prefix = normPat.slice(0, -3);
-    if (prefix && compileGlob(prefix).test(normTarget)) return true;
-  }
-  return false;
-}
-
 function matchesPathPattern(rawTarget, resolvedTarget, pattern, baseCwd) {
   const trimmed = String(pattern || "").trim();
   if (!trimmed) return false;
-  const normAbsTarget = normalizePathText(resolvedTarget);
+  const normAbsTarget = normalizeMatchPath(resolvedTarget);
   const relTarget = path.relative(baseCwd, resolvedTarget);
   const insideCwd = relTarget !== ".." && !relTarget.startsWith(`..${path.sep}`) && !path.isAbsolute(relTarget);
-  const normRelTarget = insideCwd ? normalizePathText(relTarget || ".") : null;
+  const normRelTarget = insideCwd ? normalizeMatchPath(relTarget || ".") : null;
   const rawPatSlash = trimmed.replace(/\\/g, "/");
 
   if (isAbsolutePathLike(trimmed)) {
-    const normAbsPat = normalizePathText(path.resolve(trimmed));
+    const normAbsPat = normalizeMatchPath(path.resolve(trimmed));
     return matchSinglePattern(normAbsTarget, normAbsPat);
   }
 
   let cleanPat = rawPatSlash.replace(/^\.\//, "");
-  cleanPat = normalizePathText(cleanPat);
+  cleanPat = normalizeMatchPath(cleanPat);
 
   if (normRelTarget !== null && matchSinglePattern(normRelTarget, cleanPat)) {
     return true;
@@ -151,19 +93,19 @@ function matchesPathPattern(rawTarget, resolvedTarget, pattern, baseCwd) {
   }
 
   if (!/[*?]/.test(cleanPat)) {
-    const resolvedPat = normalizePathText(path.resolve(baseCwd, trimmed));
+    const resolvedPat = normalizeMatchPath(path.resolve(baseCwd, trimmed));
     if (matchSinglePattern(normAbsTarget, resolvedPat)) return true;
   } else if (cleanPat.includes("..")) {
     const globIdx = cleanPat.search(/[*?]/);
     const prefix = globIdx === -1 ? cleanPat : cleanPat.slice(0, cleanPat.lastIndexOf("/", globIdx) + 1);
     const rest = globIdx === -1 ? "" : cleanPat.slice(prefix.length);
-    const absPrefix = normalizePathText(path.resolve(baseCwd, prefix || "."));
+    const absPrefix = normalizeMatchPath(path.resolve(baseCwd, prefix || "."));
     const absPat = rest ? `${absPrefix}/${rest}` : absPrefix;
     if (matchSinglePattern(normAbsTarget, absPat)) return true;
   }
 
   if (rawTarget && !isAbsolutePathLike(rawTarget) && normRelTarget === null) {
-    const normRaw = normalizePathText(rawTarget.replace(/^\.\//, ""));
+    const normRaw = normalizeMatchPath(rawTarget.replace(/^\.\//, ""));
     if (matchSinglePattern(normRaw, cleanPat)) return true;
   }
 

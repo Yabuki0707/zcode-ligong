@@ -1,27 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import { runNativeJson } from "./native.mjs";
+import { redactSecrets } from "./shared/redact.mjs";
+import {
+  BILLABLE_INPUT_TOKEN_KEYS,
+  BILLABLE_OUTPUT_TOKEN_KEYS,
+  CACHE_READ_TOKEN_KEYS,
+  extractTokenCount,
+} from "./shared/usage.mjs";
+import { classifyExecutionStatus, VALID_GROUP_BY } from "./shared/values.mjs";
+
+export { redactSecrets };
 
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
-const SECRET_VALUE_PATTERNS = [
-  [/sk-[a-zA-Z0-9_-]{16,}/g, "[REDACTED_KEY]"],
-  [/\bsk_live_[a-zA-Z0-9]{16,}/g, "[REDACTED_KEY]"],
-  [/\b(?:ghp|gho|ghu|ghs|ghr)_[a-zA-Z0-9]{20,}/g, "[REDACTED_TOKEN]"],
-  [/\bgithub_pat_[a-zA-Z0-9_]{20,}/g, "[REDACTED_TOKEN]"],
-  [/\b(?:hf_|glpat-|npm_)[a-zA-Z0-9_-]{16,}/g, "[REDACTED_TOKEN]"],
-  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED_KEY]"],
-  [/\bAIza[0-9A-Za-z_-]{30,}\b/g, "[REDACTED_KEY]"],
-  [/\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g, "[REDACTED_TOKEN]"],
-  [/\beyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b/g, "[REDACTED_JWT]"],
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]"],
-  [/\bBearer\s+[a-zA-Z0-9._+/=-]{8,}/gi, "Bearer [REDACTED_TOKEN]"],
-  [/\bBasic\s+[a-zA-Z0-9+/=]{8,}/gi, "Basic [REDACTED_TOKEN]"],
-  [/((?:https?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqps?):\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi, "$1[REDACTED]$3"],
-  [/((?:api[_-]?key|x-api-key|api[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|id[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|private[_-]?key|token|secret|password|passwd|passphrase)(?:\\?["'])?[ \t]*[:=][ \t]*(?:\\?["'])?)([^"'\s,\\}]{6,})/gi, "$1[REDACTED]"],
-];
-
-const SENSITIVE_KEY_RE = /^(?:api[_-]?key|x-api-key|api[_-]?secret|authorization|proxy-authorization|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|id[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|private[_-]?key|token|secret|password|passwd|passphrase|credentials|cookie|set-cookie)$/i;
 
 export function assertSafeSessionId(sessionId) {
   const value = String(sessionId ?? "").trim();
@@ -43,25 +34,6 @@ function assertWithinDir(baseDir, targetPath) {
     throw err;
   }
   return resolvedTarget;
-}
-
-export function redactSecrets(value, seen = new WeakSet()) {
-  if (typeof value === "string") {
-    let out = value;
-    for (const [pattern, replacement] of SECRET_VALUE_PATTERNS) {
-      out = out.replace(pattern, replacement);
-    }
-    return out;
-  }
-  if (value === null || typeof value !== "object") return value;
-  if (seen.has(value)) return "[CIRCULAR]";
-  seen.add(value);
-  if (Array.isArray(value)) return value.map((item) => redactSecrets(item, seen));
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    out[k] = SENSITIVE_KEY_RE.test(k) ? "[REDACTED]" : redactSecrets(v, seen);
-  }
-  return out;
 }
 
 export class ToolCallTracker {
@@ -163,21 +135,13 @@ export function redactSecretsBatch(value, env = process.env) {
 
 export function listTraces(tracesDir, env = process.env) {
   if (!fs.existsSync(tracesDir)) return [];
-  const native = runNativeJson(["trace", "list", "--dir", path.resolve(tracesDir)], { env });
-  if (native.ok && Array.isArray(native.data)) {
-    return native.data;
+  const files = listJsonlFiles(tracesDir);
+  if (shouldUseNativeForTraces(files, env)) {
+    const native = runNativeJson(["trace", "list", "--dir", path.resolve(tracesDir)], { env });
+    if (native.ok && Array.isArray(native.data)) {
+      return native.data;
+    }
   }
-  const files = fs
-    .readdirSync(tracesDir)
-    .filter((f) => f.endsWith(".jsonl"))
-    .map((f) => path.join(tracesDir, f))
-    .filter((f) => {
-      try {
-        return fs.lstatSync(f).isFile();
-      } catch {
-        return false;
-      }
-    });
 
   const items = [];
   for (const file of files) {
@@ -243,6 +207,7 @@ export function readTraceEvents(filePath) {
   const events = [];
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
+    if (Buffer.byteLength(line, "utf8") > MAX_LINE_BYTES) continue;
     try {
       events.push(JSON.parse(line));
     } catch {
@@ -253,9 +218,11 @@ export function readTraceEvents(filePath) {
 }
 
 export function summarizeTraceFromFile(filePath, env = process.env) {
-  const native = runNativeJson(["trace", "summarize", "--file", path.resolve(filePath)], { env });
-  if (native.ok && native.data && typeof native.data === "object") {
-    return native.data;
+  if (shouldUseNativeForTraces([filePath], env)) {
+    const native = runNativeJson(["trace", "summarize", "--file", path.resolve(filePath)], { env });
+    if (native.ok && native.data && typeof native.data === "object") {
+      return native.data;
+    }
   }
   return summarizeTrace(readTraceEvents(filePath));
 }
@@ -300,9 +267,8 @@ export function summarizeTrace(events) {
   };
 }
 
-const SUCCEEDED_STATUSES = new Set(["success", "completed", "end_turn", "stop"]);
-const VALID_GROUP_BY = new Set(["model", "profile", "mode"]);
 const DEFAULT_RUST_TRACE_THRESHOLD_BYTES = 8 * 1024 * 1024;
+const MAX_LINE_BYTES = 16 * 1024 * 1024;
 
 function resolveRustTraceThreshold(env = process.env) {
   const raw = env?.ZCODE_LIGONG_RUST_THRESHOLD_BYTES;
@@ -343,26 +309,6 @@ function listJsonlFiles(tracesDir) {
         return false;
       }
     });
-}
-
-function classifyTraceStatus(status) {
-  const lower = String(status ?? "").toLowerCase();
-  if (SUCCEEDED_STATUSES.has(lower)) return 1;
-  if (lower === "error" || lower.startsWith("max_") || lower.includes("fail") || lower.includes("cancel")) {
-    return 2;
-  }
-  return 0;
-}
-
-function extractTokenCount(usage, keys) {
-  if (!usage || typeof usage !== "object") return 0;
-  for (const key of keys) {
-    const val = usage[key];
-    if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
-      return Math.trunc(val);
-    }
-  }
-  return 0;
 }
 
 function calcCacheHitRate(cacheRead, input) {
@@ -569,14 +515,14 @@ export function computeTraceStats(tracesDir, options = {}, env = process.env) {
     if (!scanned) continue;
     const { item } = scanned;
     totalRuns += 1;
-    const bucket = classifyTraceStatus(item.status);
+    const bucket = classifyExecutionStatus(item.status);
     if (bucket === 1) succeeded += 1;
     else if (bucket === 2) failed += 1;
     else incomplete += 1;
 
-    const input = extractTokenCount(item.usage, ["inputTokens", "input_tokens"]);
-    const output = extractTokenCount(item.usage, ["outputTokens", "output_tokens"]);
-    const cacheRead = extractTokenCount(item.usage, ["cacheReadTokens", "cache_read_tokens", "cachedInputTokens"]);
+    const input = extractTokenCount(item.usage, BILLABLE_INPUT_TOKEN_KEYS);
+    const output = extractTokenCount(item.usage, BILLABLE_OUTPUT_TOKEN_KEYS);
+    const cacheRead = extractTokenCount(item.usage, CACHE_READ_TOKEN_KEYS);
     totalInputTokens += input;
     totalOutputTokens += output;
     totalCacheReadTokens += cacheRead;

@@ -1,18 +1,20 @@
-import readline from "node:readline";
 import { Writable } from "node:stream";
 import { APP_NAME, APP_VERSION, VALID_MODES, VALID_REASONING_LEVELS } from "./constants.mjs";
 import { resolveRuntimeContext, runPrompt } from "./runner.mjs";
-import { listTraces, redactSecrets, resolveTraceFile, summarizeTraceFromFile } from "./trace.mjs";
+import {
+  createRpcError,
+  createStdioJsonRpcServer,
+  JSONRPC_INVALID_PARAMS,
+  JSONRPC_METHOD_NOT_FOUND,
+  requireNonEmptyString,
+} from "./shared/jsonrpc-stdio.mjs";
+import { redactSecrets } from "./shared/redact.mjs";
+import { isPlainObject } from "./shared/values.mjs";
+import { listTraces, resolveTraceFile, summarizeTraceFromFile } from "./trace.mjs";
 
 const PROTOCOL_VERSION = "2024-11-05";
 const MCP_INSTRUCTIONS =
   "Auxiliary optional MCP bridge for special clients that cannot run CLI commands directly. Direct CLI invocation (zcl / zcode-ligong) with JSONL output and SKILL.md is the recommended approach.";
-
-const JSONRPC_PARSE_ERROR = -32700;
-const JSONRPC_INVALID_REQUEST = -32600;
-const JSONRPC_METHOD_NOT_FOUND = -32601;
-const JSONRPC_INVALID_PARAMS = -32602;
-const JSONRPC_INTERNAL_ERROR = -32603;
 
 const TOOLS = [
   {
@@ -82,30 +84,12 @@ const TOOLS = [
   },
 ];
 
-function isPlainObject(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function createSilentSink() {
   return new Writable({
     write(_chunk, _encoding, callback) {
       callback();
     },
   });
-}
-
-function createRpcError(code, message) {
-  const err = new Error(message);
-  err.rpcCode = code;
-  return err;
-}
-
-function requireNonEmptyString(args, key) {
-  const value = args[key];
-  if (typeof value !== "string" || !value.trim()) {
-    throw createRpcError(JSONRPC_INVALID_PARAMS, `Argument "${key}" must be a non-empty string.`);
-  }
-  return value;
 }
 
 function readOptionalString(args, key) {
@@ -230,22 +214,22 @@ async function dispatchToolCall(name, rawArgs, env, resolvedDeps) {
   }
 
   if (name === "zcode_run") {
-    const prompt = requireNonEmptyString(args, "prompt");
+    const prompt = requireNonEmptyString(args, "prompt", "Argument");
     const cwd = readOptionalString(args, "cwd");
     const cli = buildRunCli(args);
     return callRunPrompt({ prompt, cwd, resume: null, cli, env, resolvedDeps });
   }
 
   if (name === "zcode_resume") {
-    const sessionId = requireNonEmptyString(args, "sessionId");
-    const prompt = requireNonEmptyString(args, "prompt");
+    const sessionId = requireNonEmptyString(args, "sessionId", "Argument");
+    const prompt = requireNonEmptyString(args, "prompt", "Argument");
     const cwd = readOptionalString(args, "cwd");
     const cli = buildResumeCli(args);
     return callRunPrompt({ prompt, cwd, resume: sessionId, cli, env, resolvedDeps });
   }
 
   if (name === "zcode_inspect") {
-    const sessionId = requireNonEmptyString(args, "sessionId");
+    const sessionId = requireNonEmptyString(args, "sessionId", "Argument");
     const thinkingOnly = readOptionalBoolean(args, "thinkingOnly") ?? false;
     const toolsOnly = readOptionalBoolean(args, "toolsOnly") ?? false;
     const ctx = resolvedDeps.resolveRuntimeContext({ cli: {}, env });
@@ -294,15 +278,6 @@ async function dispatchToolCall(name, rawArgs, env, resolvedDeps) {
   throw createRpcError(JSONRPC_INVALID_PARAMS, `Unknown tool: ${name}`);
 }
 
-function writeMessage(output, msg) {
-  if (!output || output.destroyed || !output.writable) return;
-  try {
-    output.write(JSON.stringify(msg) + "\n");
-  } catch {
-    return;
-  }
-}
-
 export function startMcpServer({
   input = process.stdin,
   output = process.stdout,
@@ -319,122 +294,59 @@ export function startMcpServer({
     ...deps,
   };
 
-  const sendResult = (id, result) => {
-    writeMessage(output, { jsonrpc: "2.0", id, result });
-  };
+  return createStdioJsonRpcServer({
+    input,
+    output,
+    redact: resolvedDeps.redactSecrets,
+    async onRequest(msg) {
+      const { method, params } = msg;
 
-  const sendError = (id, code, message) => {
-    const safeMessage = resolvedDeps.redactSecrets(String(message || "Unknown error"));
-    writeMessage(output, { jsonrpc: "2.0", id, error: { code, message: safeMessage } });
-  };
-
-  const handleRequest = async (msg) => {
-    const { method, params } = msg;
-
-    if (method === "initialize") {
-      return {
-        protocolVersion: PROTOCOL_VERSION,
-        capabilities: { tools: {} },
-        serverInfo: {
-          name: APP_NAME,
-          version: APP_VERSION,
-        },
-        instructions: MCP_INSTRUCTIONS,
-      };
-    }
-
-    if (method === "ping") {
-      return {};
-    }
-
-    if (method === "tools/list") {
-      return { tools: TOOLS };
-    }
-
-    if (method === "tools/call") {
-      if (!isPlainObject(params) || typeof params.name !== "string" || !params.name.trim()) {
-        throw createRpcError(JSONRPC_INVALID_PARAMS, 'Parameter "name" must be a non-empty string.');
+      if (method === "initialize") {
+        return {
+          protocolVersion: PROTOCOL_VERSION,
+          capabilities: { tools: {} },
+          serverInfo: {
+            name: APP_NAME,
+            version: APP_VERSION,
+          },
+          instructions: MCP_INSTRUCTIONS,
+        };
       }
-      return dispatchToolCall(params.name, params.arguments, env, resolvedDeps);
-    }
 
-    throw createRpcError(JSONRPC_METHOD_NOT_FOUND, `Method not found: ${method}`);
-  };
-
-  const processLine = async (line) => {
-    if (!line.trim()) return;
-
-    let msg;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      sendError(null, JSONRPC_PARSE_ERROR, "Parse error");
-      return;
-    }
-
-    if (!isPlainObject(msg) || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
-      const id = isPlainObject(msg) && Object.hasOwn(msg, "id") && msg.id !== undefined ? msg.id : null;
-      sendError(id, JSONRPC_INVALID_REQUEST, "Invalid Request");
-      return;
-    }
-
-    const hasId = Object.hasOwn(msg, "id") && msg.id !== undefined;
-    if (!hasId) {
-      return;
-    }
-
-    try {
-      const result = await handleRequest(msg);
-      sendResult(msg.id, result);
-    } catch (err) {
-      if (err && typeof err.rpcCode === "number") {
-        sendError(msg.id, err.rpcCode, err.message);
-        return;
+      if (method === "ping") {
+        return {};
       }
-      if (msg.method === "tools/call") {
-        sendResult(
-          msg.id,
-          formatToolResult(
-            {
-              ok: false,
-              error: {
-                code: err?.code || "TOOL_ERROR",
-                message: err?.message || "Tool execution failed",
-              },
+
+      if (method === "tools/list") {
+        return { tools: TOOLS };
+      }
+
+      if (method === "tools/call") {
+        if (!isPlainObject(params) || typeof params.name !== "string" || !params.name.trim()) {
+          throw createRpcError(JSONRPC_INVALID_PARAMS, 'Parameter "name" must be a non-empty string.');
+        }
+        return dispatchToolCall(params.name, params.arguments, env, resolvedDeps);
+      }
+
+      throw createRpcError(JSONRPC_METHOD_NOT_FOUND, `Method not found: ${method}`);
+    },
+    onError(err, msg, { sendResult }) {
+      if (msg.method !== "tools/call") return false;
+      sendResult(
+        msg.id,
+        formatToolResult(
+          {
+            ok: false,
+            error: {
+              code: err?.code || "TOOL_ERROR",
+              message: err?.message || "Tool execution failed",
             },
-            false,
-            resolvedDeps.redactSecrets
-          )
-        );
-        return;
-      }
-      sendError(msg.id, JSONRPC_INTERNAL_ERROR, err?.message || "Internal error");
-    }
-  };
-
-  const rl = readline.createInterface({ input, crlfDelay: Infinity });
-  let queue = Promise.resolve();
-  let settled = false;
-
-  return new Promise((resolve) => {
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      queue.then(() => resolve(), () => resolve());
-    };
-    const onInputError = () => {
-      rl.close();
-      finish();
-    };
-    input.once("error", onInputError);
-    rl.once("error", onInputError);
-    rl.on("line", (line) => {
-      queue = queue.then(() => processLine(line)).catch(() => {});
-    });
-    rl.once("close", () => {
-      input.removeListener("error", onInputError);
-      rl.removeListener("error", onInputError);
-      finish();
-    });
+          },
+          false,
+          resolvedDeps.redactSecrets
+        )
+      );
+      return true;
+    },
   });
 }

@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { redactSecrets } from "./shared/redact.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BINARY_NAME = process.platform === "win32" ? "zcl-core.exe" : "zcl-core";
@@ -10,10 +11,7 @@ const TRUTHY_RE = /^(1|true|yes|on)$/i;
 const ALLOWED_ENV_KEYS = ["PATH", "PATHEXT", "SystemRoot", "WINDIR", "HOME", "USERPROFILE", "TMP", "TEMP", "LANG"];
 
 function sanitizeNativeError(text) {
-  return String(text || "")
-    .replace(/\b(?:sk-|sk_live_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|hf_|glpat-|npm_)[a-zA-Z0-9_-]{12,}/g, "[REDACTED]")
-    .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi, "$1[REDACTED]$3")
-    .slice(0, 400);
+  return redactSecrets(String(text || "")).slice(0, 400);
 }
 
 function buildMinimalEnv(env = process.env) {

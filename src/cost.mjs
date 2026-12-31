@@ -1,33 +1,14 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { APP_VERSION } from "./constants.mjs";
-import { redactSecrets } from "./trace.mjs";
+import { redactSecrets } from "./shared/redact.mjs";
+import { extractUsageBreakdown } from "./shared/usage.mjs";
+import { classifyExecutionStatus, isPlainObject } from "./shared/values.mjs";
 
 export const DEFAULT_PRICING_TABLE = Object.freeze({});
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const ALLOWED_PRICING_KEYS = new Set(["inputPerM", "outputPerM", "cacheReadPerM", "cacheWritePerM"]);
-const SUCCEEDED_STATUSES = new Set(["success", "completed", "end_turn", "stop", "ok"]);
-
-const INPUT_TOKEN_KEYS = ["inputTokens", "input_tokens"];
-const OUTPUT_TOKEN_KEYS = ["outputTokens", "output_tokens"];
-const CACHE_READ_TOKEN_KEYS = [
-  "cacheReadTokens",
-  "cache_read_tokens",
-  "cachedInputTokens",
-  "cached_input_tokens",
-  "cache_read_input_tokens",
-];
-const CACHE_WRITE_TOKEN_KEYS = [
-  "cacheWriteTokens",
-  "cache_write_tokens",
-  "cacheCreationInputTokens",
-  "cache_creation_input_tokens",
-];
-
-function isPlainObject(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
 function assertNonNegativeRate(value, field, pattern) {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
@@ -171,36 +152,6 @@ export function matchModelPricing(model, pricingTable) {
   return bestCandidate ? { key: bestCandidate.key, pricing: bestCandidate.pricing } : null;
 }
 
-function readTokenField(usage, keys) {
-  for (const key of keys) {
-    if (!Object.prototype.hasOwnProperty.call(usage, key)) continue;
-    const val = usage[key];
-    if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
-      return { found: true, value: Math.trunc(val) };
-    }
-  }
-  return { found: false, value: 0 };
-}
-
-function extractUsageTokens(usage, options) {
-  if (!isPlainObject(usage)) return null;
-  const input = readTokenField(usage, INPUT_TOKEN_KEYS);
-  const output = readTokenField(usage, OUTPUT_TOKEN_KEYS);
-  const cacheRead = readTokenField(usage, CACHE_READ_TOKEN_KEYS);
-  const cacheWrite = readTokenField(usage, CACHE_WRITE_TOKEN_KEYS);
-  if (!input.found && !output.found && !cacheRead.found && !cacheWrite.found) {
-    return null;
-  }
-  const inputIncludesCache = Boolean(usage.inputIncludesCache || options?.inputIncludesCache);
-  const billableInput = inputIncludesCache ? Math.max(0, input.value - cacheRead.value) : input.value;
-  return {
-    inputTokens: billableInput,
-    outputTokens: output.value,
-    cacheReadTokens: cacheRead.value,
-    cacheWriteTokens: cacheWrite.value,
-  };
-}
-
 function roundUsd(value) {
   const rounded = Math.round(value * 1e8) / 1e8;
   return rounded === 0 ? 0 : rounded;
@@ -219,7 +170,7 @@ function nullCostResult(pricingStatus) {
 }
 
 export function estimateRunCost(usage, model, pricingTable = DEFAULT_PRICING_TABLE, options = {}) {
-  const tokens = extractUsageTokens(usage, options);
+  const tokens = extractUsageBreakdown(usage, options);
   if (!tokens) return nullCostResult("no_usage");
   const matched = matchModelPricing(model, pricingTable);
   if (!matched) return nullCostResult("unpriced");
@@ -372,12 +323,8 @@ function compactAttributes(list) {
 }
 
 function resolveSpanStatus(statusText, hasErrors = false) {
-  const lower = String(statusText ?? "").toLowerCase();
-  if (hasErrors || lower === "error" || lower === "denied" || lower.startsWith("max_") || lower.includes("fail") || lower.includes("cancel")) {
-    return 2;
-  }
-  if (SUCCEEDED_STATUSES.has(lower)) return 1;
-  return 0;
+  if (hasErrors) return 2;
+  return classifyExecutionStatus(statusText);
 }
 
 export function exportTracesToOtel(
@@ -425,7 +372,7 @@ export function exportTracesToOtel(
           ? latestToolEnd
           : rootStartMs;
 
-    const tokens = extractUsageTokens(summary.usage, {});
+    const tokens = extractUsageBreakdown(summary.usage, {});
     const cost = estimateRunCost(summary.usage, summary.model, pricingTable);
     const rootStatusCode = resolveSpanStatus(summary.stopReason, errors.length > 0);
     const firstErrorMsg =

@@ -3,19 +3,17 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { getDefaultLigongDir } from "./constants.mjs";
+import { matchesPathPatterns, normalizeSlashPath } from "./shared/glob.mjs";
+import { killChildProcessTreeFireAndForget } from "./shared/process.mjs";
+import { createCodedError } from "./shared/values.mjs";
+
+export { matchesPathPatterns };
 
 const MAX_SEGMENT_LEN = 48;
 const MAX_GATE_TAIL_BYTES = 16 * 1024;
 const DEFAULT_GATE_TIMEOUT_MS = 120000;
 const GIT_MAX_BUFFER = 16 * 1024 * 1024;
 const MANAGED_BRANCH_PREFIX = "zcl/";
-
-function createWorktreeError(code, message, details) {
-  const err = new Error(message);
-  err.code = code;
-  if (details !== undefined) err.details = details;
-  return err;
-}
 
 function runGit(args, { cwd, env = process.env, timeout = 30000 } = {}) {
   return spawnSync("git", args, {
@@ -28,103 +26,22 @@ function runGit(args, { cwd, env = process.env, timeout = 30000 } = {}) {
   });
 }
 
-function normalizeSlashPath(value) {
-  let s = String(value || "").replace(/\\/g, "/");
-  s = s.replace(/\/{2,}/g, "/");
-  s = s.replace(/^(?:\.\/)+/, "");
-  if (s.length > 1 && !/^[A-Za-z]:\/$/.test(s)) {
-    s = s.replace(/\/+$/, "");
-  }
-  return s;
-}
-
-function normalizeMatchPath(value) {
-  const s = normalizeSlashPath(value);
-  return process.platform === "win32" ? s.toLowerCase() : s;
-}
-
-function compileGlob(normPat) {
-  let re = "^";
-  let i = 0;
-  while (i < normPat.length) {
-    const c = normPat[i];
-    if (c === "*") {
-      if (normPat[i + 1] === "*") {
-        if (normPat[i + 2] === "/") {
-          re += "(?:.*/)?";
-          i += 3;
-          continue;
-        }
-        re += ".*";
-        i += 2;
-        continue;
-      }
-      re += "[^/]*";
-      i += 1;
-      continue;
-    }
-    if (c === "?") {
-      re += "[^/]";
-      i += 1;
-      continue;
-    }
-    re += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    i += 1;
-  }
-  re += "$";
-  return new RegExp(re, process.platform === "win32" ? "i" : "");
-}
-
-function matchSinglePattern(normTarget, normPat) {
-  if (!normPat) return false;
-  if (!/[*?]/.test(normPat)) {
-    return normTarget === normPat || normTarget.startsWith(normPat + "/");
-  }
-  if (normPat.endsWith("/**")) {
-    const prefix = normPat.slice(0, -3);
-    if (prefix && normTarget === prefix) return true;
-  }
-  const re = compileGlob(normPat);
-  if (re.test(normTarget)) return true;
-  if (normPat.endsWith("/**")) {
-    const prefix = normPat.slice(0, -3);
-    if (prefix && compileGlob(prefix).test(normTarget)) return true;
-  }
-  return false;
-}
-
-export function matchesPathPatterns(relPath, patterns = []) {
-  if (!relPath || !Array.isArray(patterns) || patterns.length === 0) {
-    return false;
-  }
-  const normTarget = normalizeMatchPath(relPath);
-  if (!normTarget) return false;
-  for (const pat of patterns) {
-    if (typeof pat !== "string") continue;
-    const trimmed = pat.trim();
-    if (!trimmed) continue;
-    const normPat = normalizeMatchPath(trimmed);
-    if (matchSinglePattern(normTarget, normPat)) return true;
-  }
-  return false;
-}
-
 export function sanitizeWorktreeSegment(raw) {
   if (raw === null || raw === undefined) {
-    throw createWorktreeError("INVALID_WORKTREE_SEGMENT", "Worktree segment must not be empty.");
+    throw createCodedError("INVALID_WORKTREE_SEGMENT", "Worktree segment must not be empty.");
   }
   const text = String(raw).trim();
   if (!text) {
-    throw createWorktreeError("INVALID_WORKTREE_SEGMENT", "Worktree segment must not be empty.");
+    throw createCodedError("INVALID_WORKTREE_SEGMENT", "Worktree segment must not be empty.");
   }
   if (text.includes("..") || text.includes("/") || text.includes("\\")) {
-    throw createWorktreeError(
+    throw createCodedError(
       "INVALID_WORKTREE_SEGMENT",
       `Invalid worktree segment "${text}": must not contain "..", "/", or "\\".`
     );
   }
   if (text === ".") {
-    throw createWorktreeError("INVALID_WORKTREE_SEGMENT", `Invalid worktree segment "${text}".`);
+    throw createCodedError("INVALID_WORKTREE_SEGMENT", `Invalid worktree segment "${text}".`);
   }
   let slug = text.replace(/[^A-Za-z0-9._-]+/g, "-");
   slug = slug.replace(/-{2,}/g, "-");
@@ -133,7 +50,7 @@ export function sanitizeWorktreeSegment(raw) {
     slug = slug.slice(0, MAX_SEGMENT_LEN).replace(/[._-]+$/, "");
   }
   if (!slug || slug.includes("..") || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug)) {
-    throw createWorktreeError(
+    throw createCodedError(
       "INVALID_WORKTREE_SEGMENT",
       `Invalid worktree segment "${text}": could not form a safe slug.`
     );
@@ -141,7 +58,7 @@ export function sanitizeWorktreeSegment(raw) {
   if (slug.toLowerCase().endsWith(".lock")) {
     slug = slug.slice(0, -5).replace(/[._-]+$/, "");
     if (!slug) {
-      throw createWorktreeError(
+      throw createCodedError(
         "INVALID_WORKTREE_SEGMENT",
         `Invalid worktree segment "${text}": ".lock" suffix is not allowed.`
       );
@@ -154,13 +71,13 @@ export function resolveRepoInfo(cwd = process.cwd()) {
   const targetCwd = path.resolve(cwd);
   const topRes = runGit(["rev-parse", "--show-toplevel"], { cwd: targetCwd });
   if (topRes.error) {
-    throw createWorktreeError(
+    throw createCodedError(
       "GIT_UNAVAILABLE",
       `Failed to execute git in "${targetCwd}": ${topRes.error.message}`
     );
   }
   if (topRes.status !== 0) {
-    throw createWorktreeError(
+    throw createCodedError(
       "NOT_GIT_REPO",
       `Directory "${targetCwd}" is not inside a git repository.`
     );
@@ -169,7 +86,7 @@ export function resolveRepoInfo(cwd = process.cwd()) {
 
   const headRes = runGit(["rev-parse", "HEAD"], { cwd: repoRoot });
   if (headRes.status !== 0) {
-    throw createWorktreeError(
+    throw createCodedError(
       "NO_HEAD_COMMIT",
       `Repository "${repoRoot}" has no HEAD commit yet.`
     );
@@ -178,7 +95,7 @@ export function resolveRepoInfo(cwd = process.cwd()) {
 
   const statusRes = runGit(["status", "--porcelain=v1", "-z"], { cwd: repoRoot });
   if (statusRes.status !== 0) {
-    throw createWorktreeError(
+    throw createCodedError(
       "GIT_STATUS_FAILED",
       `Failed to inspect git status in "${repoRoot}": ${(statusRes.stderr || "").trim()}`
     );
@@ -200,11 +117,11 @@ export function createManagedWorktree({
   if (baseRef !== undefined && baseRef !== null && String(baseRef).trim() !== "") {
     const refText = String(baseRef).trim();
     if (refText.startsWith("-")) {
-      throw createWorktreeError("INVALID_BASE_REF", `Invalid baseRef "${refText}".`);
+      throw createCodedError("INVALID_BASE_REF", `Invalid baseRef "${refText}".`);
     }
     const refRes = runGit(["rev-parse", "--verify", `${refText}^{commit}`], { cwd: info.repoRoot });
     if (refRes.status !== 0) {
-      throw createWorktreeError(
+      throw createCodedError(
         "INVALID_BASE_REF",
         `Cannot resolve baseRef "${refText}" to a commit in "${info.repoRoot}".`
       );
@@ -231,7 +148,7 @@ export function createManagedWorktree({
     cwd: info.repoRoot,
   });
   if (addRes.status !== 0) {
-    throw createWorktreeError(
+    throw createCodedError(
       "WORKTREE_CREATE_FAILED",
       `Failed to create worktree at "${worktreePath}" on branch "${branchName}": ${(addRes.stderr || addRes.stdout || "").trim()}`
     );
@@ -308,17 +225,17 @@ export function collectWorktreeDiffAudit({
   denyPaths = [],
 } = {}) {
   if (!worktreePath) {
-    throw createWorktreeError("INVALID_WORKTREE_PATH", "worktreePath is required.");
+    throw createCodedError("INVALID_WORKTREE_PATH", "worktreePath is required.");
   }
   const ref = String(baseCommit || "").trim();
   if (!ref || ref.startsWith("-")) {
-    throw createWorktreeError("INVALID_BASE_REF", `Invalid baseCommit "${ref}".`);
+    throw createCodedError("INVALID_BASE_REF", `Invalid baseCommit "${ref}".`);
   }
   const wtDir = path.resolve(worktreePath);
 
   const diffRes = runGit(["diff", "--name-only", "-z", ref], { cwd: wtDir });
   if (diffRes.status !== 0) {
-    throw createWorktreeError(
+    throw createCodedError(
       "DIFF_AUDIT_FAILED",
       `Failed to run git diff against "${ref}" in "${wtDir}": ${(diffRes.stderr || "").trim()}`
     );
@@ -326,7 +243,7 @@ export function collectWorktreeDiffAudit({
 
   const untrackedRes = runGit(["ls-files", "--others", "--exclude-standard", "-z"], { cwd: wtDir });
   if (untrackedRes.status !== 0) {
-    throw createWorktreeError(
+    throw createCodedError(
       "DIFF_AUDIT_FAILED",
       `Failed to list untracked files in "${wtDir}": ${(untrackedRes.stderr || "").trim()}`
     );
@@ -334,7 +251,7 @@ export function collectWorktreeDiffAudit({
 
   const statusRes = runGit(["status", "--porcelain=v1", "-z", "-uall"], { cwd: wtDir });
   if (statusRes.status !== 0) {
-    throw createWorktreeError(
+    throw createCodedError(
       "DIFF_AUDIT_FAILED",
       `Failed to inspect git status in "${wtDir}": ${(statusRes.stderr || "").trim()}`
     );
@@ -342,7 +259,7 @@ export function collectWorktreeDiffAudit({
 
   const statRes = runGit(["diff", "--stat", ref], { cwd: wtDir });
   if (statRes.status !== 0) {
-    throw createWorktreeError(
+    throw createCodedError(
       "DIFF_AUDIT_FAILED",
       `Failed to collect git diff stat in "${wtDir}": ${(statRes.stderr || "").trim()}`
     );
@@ -401,45 +318,6 @@ function createTailBuffer(maxBytes = MAX_GATE_TAIL_BYTES) {
   };
 }
 
-function killProcessTree(child) {
-  if (!child || !child.pid) return;
-  if (process.platform === "win32") {
-    const res = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-      windowsHide: true,
-      stdio: "ignore",
-    });
-    if (res.status !== 0 && !child.killed) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        return;
-      }
-    }
-    return;
-  }
-  try {
-    process.kill(-child.pid, "SIGTERM");
-  } catch {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      return;
-    }
-  }
-  const forceTimer = setTimeout(() => {
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        return;
-      }
-    }
-  }, 500);
-  if (typeof forceTimer.unref === "function") forceTimer.unref();
-}
-
 export function runGateCommand({
   command,
   cwd = process.cwd(),
@@ -448,7 +326,7 @@ export function runGateCommand({
 } = {}) {
   const cmdText = typeof command === "string" ? command.trim() : "";
   if (!cmdText) {
-    throw createWorktreeError("INVALID_GATE_COMMAND", "Gate command must be a non-empty string.");
+    throw createCodedError("INVALID_GATE_COMMAND", "Gate command must be a non-empty string.");
   }
 
   return new Promise((resolve) => {
@@ -498,7 +376,7 @@ export function runGateCommand({
     if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
       timer = setTimeout(() => {
         timedOut = true;
-        killProcessTree(child);
+        killChildProcessTreeFireAndForget(child);
       }, timeoutMs);
     }
 

@@ -2,7 +2,9 @@ import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { resolveNativeBinary } from "./native.mjs";
 import { evaluatePermissionRequest } from "./policy.mjs";
-import { redactSecrets } from "./trace.mjs";
+import { killChildProcessTree } from "./shared/process.mjs";
+import { redactSecrets } from "./shared/redact.mjs";
+import { extractUsageTotalTokens } from "./shared/usage.mjs";
 
 const MAX_STDERR_BYTES = 64 * 1024;
 const MAX_TIMEOUT_MS = 2147483647;
@@ -30,22 +32,11 @@ function extractBlockText(content) {
   return { text, reasoning };
 }
 
-function extractUsageTokens(usage) {
-  if (!usage || typeof usage !== "object") return 0;
-  const input = Number(usage.inputTokens ?? usage.input_tokens ?? usage.promptTokens ?? usage.prompt_tokens ?? 0);
-  const output = Number(usage.outputTokens ?? usage.output_tokens ?? usage.completionTokens ?? usage.completion_tokens ?? 0);
-  const safeIn = Number.isFinite(input) && input > 0 ? input : 0;
-  const safeOut = Number.isFinite(output) && output > 0 ? output : 0;
-  if (safeIn + safeOut > 0) return safeIn + safeOut;
-  const total = Number(usage.totalTokens ?? usage.total_tokens ?? 0);
-  return Number.isFinite(total) && total > 0 ? total : 0;
-}
-
 function checkTokenLimit(state, usage) {
   if (!usage) return false;
   state.usage = usage;
   if (state.maxTokens !== null && state.maxTokens !== undefined) {
-    const total = extractUsageTokens(usage);
+    const total = extractUsageTotalTokens(usage);
     if (total > state.maxTokens) {
       state.abort("MAX_TOKENS_EXCEEDED", `Token limit exceeded (${total} > max=${state.maxTokens}).`);
       return true;
@@ -181,81 +172,6 @@ function handleSessionEvent(params, state, emit) {
       },
     });
   }
-}
-
-function killProcessTree(child, { supervised = false, jobHealthy = true } = {}) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) {
-    return Promise.resolve();
-  }
-  const pid = child.pid;
-  if (!pid) return Promise.resolve();
-
-  return new Promise((resolve) => {
-    let settled = false;
-    let killEscalation = null;
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (killEscalation) clearTimeout(killEscalation);
-      resolve();
-    };
-    const timer = setTimeout(done, 2500);
-    child.once("close", done);
-
-    if (process.platform === "win32") {
-      if (supervised && jobHealthy) {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          done();
-        }
-        return;
-      }
-      try {
-        const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
-          stdio: "ignore",
-          windowsHide: true,
-        });
-        killer.on("error", () => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            done();
-          }
-        });
-        killer.on("close", () => setTimeout(done, 50));
-      } catch {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          done();
-        }
-      }
-      return;
-    }
-
-    try {
-      process.kill(-pid, "SIGTERM");
-    } catch {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        done();
-      }
-    }
-    killEscalation = setTimeout(() => {
-      try {
-        process.kill(-pid, "SIGKILL");
-      } catch {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          done();
-        }
-      }
-    }, 1500);
-  });
 }
 
 export class ZCodeAppServerClient {
@@ -582,11 +498,26 @@ export class ZCodeAppServerClient {
     timeoutMs = 300000,
     maxToolCalls = null,
     maxTokens = null,
+    signal = undefined,
   }) {
     if (delivery !== undefined && !ALLOWED_DELIVERY_MODES.has(delivery)) {
       const err = new Error(`Invalid delivery mode: ${String(delivery)}`);
       err.code = "INVALID_DELIVERY_MODE";
       throw err;
+    }
+
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        error: { code: "TURN_CANCELLED", message: "Turn cancelled before start." },
+        reasoning: "",
+        response: "",
+        usage: null,
+        toolCallCount: 0,
+        stopReason: "cancelled",
+        turnDurationMs: 0,
+        modelSelection: modelSelection || null,
+      };
     }
 
     const clampedMs = Math.min(Math.max(1, Math.floor(timeoutMs)), MAX_TIMEOUT_MS);
@@ -610,6 +541,13 @@ export class ZCodeAppServerClient {
         error: { code, message },
       });
     };
+
+    const onAbortSignal = () => {
+      abort("TURN_CANCELLED", "Turn cancelled by caller.");
+    };
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbortSignal, { once: true });
+    }
 
     this.turnState = {
       reasoning: "",
@@ -664,12 +602,15 @@ export class ZCodeAppServerClient {
         response: this.turnState.response,
         usage: this.turnState.usage,
         toolCallCount: this.turnState.toolCallCount,
-        stopReason: outcome.ok ? this.turnState.stopReason : "error",
+        stopReason: outcome.ok ? this.turnState.stopReason : outcome.error?.code === "TURN_CANCELLED" ? "cancelled" : "error",
         turnDurationMs: this.turnState.turnDurationMs,
         modelSelection: this.turnState.resolvedModel,
       };
     } finally {
       clearTimeout(timer);
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbortSignal);
+      }
       this.turnState = null;
     }
   }
@@ -720,6 +661,6 @@ export class ZCodeAppServerClient {
       this.child?.stdin?.destroy?.();
     }
     const jobHealthy = !/failed to (?:create Windows|assign child process to) Job Object/i.test(this.stderrText);
-    await killProcessTree(this.child, { supervised: this.supervised, jobHealthy });
+    await killChildProcessTree(this.child, { supervised: this.supervised, jobHealthy });
   }
 }

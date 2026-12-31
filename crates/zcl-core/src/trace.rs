@@ -618,10 +618,11 @@ fn classify_status(status: &str) -> u8 {
     let lower = status.to_lowercase();
     if matches!(
         lower.as_str(),
-        "success" | "completed" | "end_turn" | "stop"
+        "success" | "completed" | "end_turn" | "stop" | "ok"
     ) {
         1
     } else if lower == "error"
+        || lower == "denied"
         || lower.starts_with("max_")
         || lower.contains("fail")
         || lower.contains("cancel")

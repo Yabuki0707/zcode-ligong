@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isExistingFile } from "./shared/values.mjs";
 
 export const MIN_ZCODE_NODE_MAJOR = 22;
 export const MIN_ZCODE_NODE_MINOR = 16;
@@ -62,15 +63,6 @@ const PROBE_SCRIPT = [
 ].join(" ");
 
 const engineRequirementsCache = new Map();
-
-function isExistingFile(filePath) {
-  if (!filePath || typeof filePath !== "string") return false;
-  try {
-    return fs.statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
-}
 
 function canonicalizePath(filePath, platform = process.platform) {
   let resolved;

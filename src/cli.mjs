@@ -12,6 +12,7 @@ import { startMcpServer } from "./mcp.mjs";
 import { formatModelString } from "./paths.mjs";
 import { resolveRuntimeContext, runPrompt } from "./runner.mjs";
 import { buildRuntimeDiagnostics } from "./runtime.mjs";
+import { VALID_GROUP_BY } from "./shared/values.mjs";
 import {
   computeTraceStats,
   listTraces,
@@ -25,7 +26,6 @@ const MAX_TIMEOUT_SEC = 2147483;
 const MAX_STDIN_BYTES = 10 * 1024 * 1024;
 const KNOWN_COMMANDS = new Set(["run", "doctor", "models", "config", "trace", "sessions", "inspect", "jobs", "mcp", "acp"]);
 const CLI_BIN_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "zcode-ligong.mjs");
-const VALID_GROUP_BY = new Set(["model", "profile", "mode"]);
 const DURATION_UNITS_MS = {
   ms: 1,
   s: 1000,
@@ -439,157 +439,186 @@ function printTraceSummary(summary, opts) {
   process.stdout.write(lines.join("\n") + "\n");
 }
 
+function handleTraceList(tracesDir, opts) {
+  const items = listTraces(tracesDir);
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(items, null, 2) + "\n");
+    return 0;
+  }
+  if (items.length === 0) {
+    process.stdout.write("No traces recorded yet.\n");
+    return 0;
+  }
+  for (const it of items) {
+    process.stdout.write(
+      `${it.sessionId}  ${it.status.padEnd(10)}  ${String(it.mode || "-").padEnd(7)}  tools=${it.toolCount}  think=${it.thinkingChars}  ${it.model || "-"}\n`
+    );
+  }
+  return 0;
+}
+
+function handleTraceShow(tracesDir, cmd, target, opts) {
+  if (!target) throw new Error("Missing <sessionId>.");
+  const file = resolveTraceFile(tracesDir, target);
+  if (!file) throw new Error(`Trace not found for session: ${target}`);
+  const summary = summarizeTraceFromFile(file);
+  if (cmd === "inspect" && !opts.json) {
+    const thinkingPreview = summary.reasoning ? summary.reasoning.slice(0, 400) : "(none)";
+    const lines = [
+      `Inspect ${summary.sessionId} [${summary.stopReason}] mode=${summary.mode} model=${summary.model}`,
+      `tools=${summary.toolCalls.length} permissions=${summary.permissionDecisions.length} errors=${summary.errors.length} duration=${summary.durationMs ?? "-"}ms`,
+      `thinking_preview: ${thinkingPreview.replace(/\s+/g, " ")}`,
+      `response_preview: ${(summary.response || "(none)").slice(0, 300).replace(/\s+/g, " ")}`,
+    ];
+    process.stdout.write(lines.join("\n") + "\n");
+    return 0;
+  }
+  printTraceSummary(summary, opts);
+  return 0;
+}
+
+function handleTraceSearch(tracesDir, opts) {
+  const sinceMs = opts.since ? Date.now() - parseDurationMs(opts.since) : undefined;
+  if (opts.limit !== undefined && (!Number.isInteger(opts.limit) || opts.limit <= 0)) {
+    throw new Error(`Invalid --limit value: ${opts.limit} (must be a positive integer).`);
+  }
+  const items = searchTraces(
+    tracesDir,
+    {
+      denied: Boolean(opts.denied),
+      tool: opts.tool,
+      model: opts.model,
+      status: opts.status,
+      query: opts.query,
+      sinceMs,
+      limit: opts.limit,
+    },
+    process.env
+  );
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(items, null, 2) + "\n");
+    return 0;
+  }
+  if (items.length === 0) {
+    process.stdout.write("No matching traces found.\n");
+    return 0;
+  }
+  for (const it of items) {
+    process.stdout.write(
+      `${it.sessionId}  ${String(it.status || "-").padEnd(10)}  ${String(it.mode || "-").padEnd(7)}  tools=${it.toolCount}  denied=${it.deniedCount}  think=${it.thinkingChars}  ${it.model || "-"}\n`
+    );
+  }
+  return 0;
+}
+
+function handleTraceStats(tracesDir, cfg, opts) {
+  const sinceMs = opts.since ? Date.now() - parseDurationMs(opts.since) : undefined;
+  if (opts.groupBy && !VALID_GROUP_BY.has(opts.groupBy)) {
+    throw new Error(`Invalid --group-by value "${opts.groupBy}". Allowed: model, profile, mode.`);
+  }
+  const rawStats = computeTraceStats(
+    tracesDir,
+    {
+      sinceMs,
+      groupBy: opts.groupBy,
+    },
+    process.env
+  );
+  const pricingTable = loadPricingTable(opts.pricing || cfg.pricingFile, cfg.pricing);
+  const stats = enrichStatsWithCost(rawStats, pricingTable);
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(stats, null, 2) + "\n");
+    return 0;
+  }
+  const hitPct = `${Math.round((stats.cacheHitRate || 0) * 1000) / 10}%`;
+  const costLabel =
+    stats.totalCostUsd !== null && stats.totalCostUsd !== undefined
+      ? `$${stats.totalCostUsd} (priced=${stats.pricedRuns}, unpriced=${stats.unpricedRuns})`
+      : `n/a (unpriced=${stats.unpricedRuns})`;
+  const lines = [
+    `Runs:       ${stats.totalRuns} (succeeded=${stats.succeeded}, failed=${stats.failed}, incomplete=${stats.incomplete})`,
+    `Tokens:     in=${stats.totalInputTokens} out=${stats.totalOutputTokens} cacheRead=${stats.totalCacheReadTokens} (hit=${hitPct})`,
+    `Cost:       ${costLabel}`,
+    `AvgDur:     ${Math.round(stats.avgDurationMs || 0)}ms`,
+    `ToolCalls:  ${stats.totalToolCalls} (denied=${stats.totalDenied})`,
+  ];
+  if (Array.isArray(stats.groups) && stats.groups.length > 0) {
+    lines.push("", `--- By ${opts.groupBy || "model"} ---`);
+    for (const g of stats.groups) {
+      const gHit = `${Math.round((g.cacheHitRate || 0) * 1000) / 10}%`;
+      lines.push(
+        `${String(g.key).padEnd(28)}  runs=${g.runs}  ok=${g.succeeded}  fail=${g.failed}  in=${g.inputTokens}  out=${g.outputTokens}  hit=${gHit}  avg=${Math.round(g.avgDurationMs || 0)}ms`
+      );
+    }
+  }
+  process.stdout.write(lines.join("\n") + "\n");
+  return 0;
+}
+
+function handleTraceExport(tracesDir, cfg, opts) {
+  const fmt = String(opts.format || "otel").toLowerCase();
+  if (fmt !== "otel") {
+    throw new Error(`Unsupported trace export format "${fmt}". Allowed: otel.`);
+  }
+  const sinceMs = opts.since ? Date.now() - parseDurationMs(opts.since) : undefined;
+  const items = searchTraces(tracesDir, { sinceMs, limit: opts.limit }, process.env);
+  const summaries = items.map((it) => summarizeTraceFromFile(it.file, process.env));
+  const pricingTable = loadPricingTable(opts.pricing || cfg.pricingFile, cfg.pricing);
+  const payload = exportTracesToOtel(summaries, {
+    serviceName: APP_NAME,
+    serviceVersion: APP_VERSION,
+    pricingTable,
+  });
+  const text = JSON.stringify(payload, null, 2) + "\n";
+  if (opts.out) {
+    fs.writeFileSync(path.resolve(opts.out), text, "utf8");
+    process.stdout.write(`Exported ${summaries.length} trace(s) to ${path.resolve(opts.out)}\n`);
+  } else {
+    process.stdout.write(text);
+  }
+  return 0;
+}
+
 function handleTraceOrSessions(cmd, sub, arg, opts) {
   const cfg = resolveEffectiveConfig({ cli: { config: opts.config } });
   const tracesDir = cfg.ligongPaths.tracesDir;
   const action = cmd === "inspect" ? "show" : sub || "list";
   const target = cmd === "inspect" ? sub : arg;
 
-  if (action === "list") {
-    const items = listTraces(tracesDir);
-    if (opts.json) {
-      process.stdout.write(JSON.stringify(items, null, 2) + "\n");
-      return 0;
-    }
-    if (items.length === 0) {
-      process.stdout.write("No traces recorded yet.\n");
-      return 0;
-    }
-    for (const it of items) {
-      process.stdout.write(
-        `${it.sessionId}  ${it.status.padEnd(10)}  ${String(it.mode || "-").padEnd(7)}  tools=${it.toolCount}  think=${it.thinkingChars}  ${it.model || "-"}\n`
-      );
-    }
-    return 0;
-  }
-
-  if (action === "show") {
-    if (!target) throw new Error("Missing <sessionId>.");
-    const file = resolveTraceFile(tracesDir, target);
-    if (!file) throw new Error(`Trace not found for session: ${target}`);
-    const summary = summarizeTraceFromFile(file);
-    if (cmd === "inspect" && !opts.json) {
-      const thinkingPreview = summary.reasoning ? summary.reasoning.slice(0, 400) : "(none)";
-      const lines = [
-        `Inspect ${summary.sessionId} [${summary.stopReason}] mode=${summary.mode} model=${summary.model}`,
-        `tools=${summary.toolCalls.length} permissions=${summary.permissionDecisions.length} errors=${summary.errors.length} duration=${summary.durationMs ?? "-"}ms`,
-        `thinking_preview: ${thinkingPreview.replace(/\s+/g, " ")}`,
-        `response_preview: ${(summary.response || "(none)").slice(0, 300).replace(/\s+/g, " ")}`,
-      ];
-      process.stdout.write(lines.join("\n") + "\n");
-      return 0;
-    }
-    printTraceSummary(summary, opts);
-    return 0;
-  }
-
-  if (action === "search" && cmd === "trace") {
-    const sinceMs = opts.since ? Date.now() - parseDurationMs(opts.since) : undefined;
-    if (opts.limit !== undefined && (!Number.isInteger(opts.limit) || opts.limit <= 0)) {
-      throw new Error(`Invalid --limit value: ${opts.limit} (must be a positive integer).`);
-    }
-    const items = searchTraces(
-      tracesDir,
-      {
-        denied: Boolean(opts.denied),
-        tool: opts.tool,
-        model: opts.model,
-        status: opts.status,
-        query: opts.query,
-        sinceMs,
-        limit: opts.limit,
-      },
-      process.env
-    );
-    if (opts.json) {
-      process.stdout.write(JSON.stringify(items, null, 2) + "\n");
-      return 0;
-    }
-    if (items.length === 0) {
-      process.stdout.write("No matching traces found.\n");
-      return 0;
-    }
-    for (const it of items) {
-      process.stdout.write(
-        `${it.sessionId}  ${String(it.status || "-").padEnd(10)}  ${String(it.mode || "-").padEnd(7)}  tools=${it.toolCount}  denied=${it.deniedCount}  think=${it.thinkingChars}  ${it.model || "-"}\n`
-      );
-    }
-    return 0;
-  }
-
-  if (action === "stats" && cmd === "trace") {
-    const sinceMs = opts.since ? Date.now() - parseDurationMs(opts.since) : undefined;
-    if (opts.groupBy && !VALID_GROUP_BY.has(opts.groupBy)) {
-      throw new Error(`Invalid --group-by value "${opts.groupBy}". Allowed: model, profile, mode.`);
-    }
-    const rawStats = computeTraceStats(
-      tracesDir,
-      {
-        sinceMs,
-        groupBy: opts.groupBy,
-      },
-      process.env
-    );
-    const pricingTable = loadPricingTable(opts.pricing || cfg.pricingFile, cfg.pricing);
-    const stats = enrichStatsWithCost(rawStats, pricingTable);
-    if (opts.json) {
-      process.stdout.write(JSON.stringify(stats, null, 2) + "\n");
-      return 0;
-    }
-    const hitPct = `${Math.round((stats.cacheHitRate || 0) * 1000) / 10}%`;
-    const costLabel =
-      stats.totalCostUsd !== null && stats.totalCostUsd !== undefined
-        ? `$${stats.totalCostUsd} (priced=${stats.pricedRuns}, unpriced=${stats.unpricedRuns})`
-        : `n/a (unpriced=${stats.unpricedRuns})`;
-    const lines = [
-      `Runs:       ${stats.totalRuns} (succeeded=${stats.succeeded}, failed=${stats.failed}, incomplete=${stats.incomplete})`,
-      `Tokens:     in=${stats.totalInputTokens} out=${stats.totalOutputTokens} cacheRead=${stats.totalCacheReadTokens} (hit=${hitPct})`,
-      `Cost:       ${costLabel}`,
-      `AvgDur:     ${Math.round(stats.avgDurationMs || 0)}ms`,
-      `ToolCalls:  ${stats.totalToolCalls} (denied=${stats.totalDenied})`,
-    ];
-    if (Array.isArray(stats.groups) && stats.groups.length > 0) {
-      lines.push("", `--- By ${opts.groupBy || "model"} ---`);
-      for (const g of stats.groups) {
-        const gHit = `${Math.round((g.cacheHitRate || 0) * 1000) / 10}%`;
-        lines.push(
-          `${String(g.key).padEnd(28)}  runs=${g.runs}  ok=${g.succeeded}  fail=${g.failed}  in=${g.inputTokens}  out=${g.outputTokens}  hit=${gHit}  avg=${Math.round(g.avgDurationMs || 0)}ms`
-        );
-      }
-    }
-    process.stdout.write(lines.join("\n") + "\n");
-    return 0;
-  }
-
-  if (action === "export" && cmd === "trace") {
-    const fmt = String(opts.format || "otel").toLowerCase();
-    if (fmt !== "otel") {
-      throw new Error(`Unsupported trace export format "${fmt}". Allowed: otel.`);
-    }
-    const sinceMs = opts.since ? Date.now() - parseDurationMs(opts.since) : undefined;
-    const items = searchTraces(tracesDir, { sinceMs, limit: opts.limit }, process.env);
-    const summaries = items.map((it) => summarizeTraceFromFile(it.file, process.env));
-    const pricingTable = loadPricingTable(opts.pricing || cfg.pricingFile, cfg.pricing);
-    const payload = exportTracesToOtel(summaries, {
-      serviceName: APP_NAME,
-      serviceVersion: APP_VERSION,
-      pricingTable,
-    });
-    const text = JSON.stringify(payload, null, 2) + "\n";
-    if (opts.out) {
-      fs.writeFileSync(path.resolve(opts.out), text, "utf8");
-      process.stdout.write(`Exported ${summaries.length} trace(s) to ${path.resolve(opts.out)}\n`);
-    } else {
-      process.stdout.write(text);
-    }
-    return 0;
-  }
+  if (action === "list") return handleTraceList(tracesDir, opts);
+  if (action === "show") return handleTraceShow(tracesDir, cmd, target, opts);
+  if (action === "search" && cmd === "trace") return handleTraceSearch(tracesDir, opts);
+  if (action === "stats" && cmd === "trace") return handleTraceStats(tracesDir, cfg, opts);
+  if (action === "export" && cmd === "trace") return handleTraceExport(tracesDir, cfg, opts);
 
   throw new Error(
     cmd === "trace"
       ? `Unknown trace subcommand: ${action}. Use list | show | search | stats | export.`
       : `Unknown ${cmd} subcommand: ${action}. Use list | show.`
   );
+}
+
+export function stripDetachFlag(argv) {
+  const out = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") {
+      out.push(...argv.slice(i));
+      break;
+    }
+    if (arg === "--detach") {
+      continue;
+    }
+    out.push(arg);
+    const eqIdx = arg.startsWith("--") ? arg.indexOf("=") : -1;
+    const flag = eqIdx === -1 ? arg : arg.slice(0, eqIdx);
+    const spec = FLAG_SPECS[flag];
+    if (spec && spec.kind !== "bool" && eqIdx === -1 && i + 1 < argv.length) {
+      i += 1;
+      out.push(argv[i]);
+    }
+  }
+  return out;
 }
 
 function handleJobs(sub, target, opts) {
@@ -696,8 +725,11 @@ export async function main(argv = process.argv.slice(2)) {
     }
 
     if (opts.detach) {
+      if (opts.prompt === "-") {
+        throw new Error("--detach cannot be used with stdin prompt (-p -). Pass the prompt text directly.");
+      }
       const cfg = resolveEffectiveConfig({ cli: opts });
-      const childArgs = argv.filter((a) => a !== "--detach");
+      const childArgs = stripDetachFlag(argv);
       const job = startDetachedJob({
         rootDir: cfg.ligongPaths.root,
         binPath: CLI_BIN_PATH,

@@ -1,27 +1,25 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isPidAlive, terminatePidTreeSync } from "./shared/process.mjs";
+import { createCodedError } from "./shared/values.mjs";
 
 const SAFE_JOB_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const DEFAULT_TAIL_BYTES = 16384;
 const MAX_JOB_ID_ATTEMPTS = 16;
 
-function createJobError(code, message) {
-  const err = new Error(message);
-  err.code = code;
-  return err;
-}
+export { isPidAlive };
 
 export function assertSafeJobId(jobId) {
   if (typeof jobId !== "string" || !SAFE_JOB_ID_REGEX.test(jobId)) {
-    throw createJobError(
+    throw createCodedError(
       "INVALID_JOB_ID",
       `Invalid job ID "${String(jobId)}": must match ${SAFE_JOB_ID_REGEX.source}.`
     );
   }
   if (jobId.includes("..") || jobId.includes("/") || jobId.includes("\\")) {
-    throw createJobError(
+    throw createCodedError(
       "INVALID_JOB_ID",
       `Invalid job ID "${jobId}": must not contain "..", "/", or "\\".`
     );
@@ -31,7 +29,7 @@ export function assertSafeJobId(jobId) {
 
 export function getJobsDir(rootDir) {
   if (typeof rootDir !== "string" || !rootDir.trim()) {
-    throw createJobError("INVALID_ROOT_DIR", "rootDir must be a non-empty string.");
+    throw createCodedError("INVALID_ROOT_DIR", "rootDir must be a non-empty string.");
   }
   return path.join(rootDir, "jobs");
 }
@@ -64,21 +62,6 @@ function atomicWriteJson(filePath, data) {
   }
 }
 
-export function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === "EPERM";
-  }
-}
-
-function sleepSync(ms) {
-  const view = new Int32Array(new SharedArrayBuffer(4));
-  Atomics.wait(view, 0, 0, ms);
-}
-
 function openUniqueLogFile(jobsDir) {
   for (let attempt = 0; attempt < MAX_JOB_ID_ATTEMPTS; attempt += 1) {
     const jobId = generateJobId();
@@ -91,7 +74,7 @@ function openUniqueLogFile(jobsDir) {
       if (err?.code !== "EEXIST") throw err;
     }
   }
-  throw createJobError("JOB_ID_COLLISION", "Failed to allocate a unique job ID.");
+  throw createCodedError("JOB_ID_COLLISION", "Failed to allocate a unique job ID.");
 }
 
 function readJobRecordSafe(filePath, expectedJobId = null) {
@@ -148,10 +131,10 @@ export function startDetachedJob({
 } = {}) {
   const jobsDir = getJobsDir(rootDir);
   if (typeof binPath !== "string" || !binPath.trim()) {
-    throw createJobError("INVALID_BIN_PATH", "binPath must be a non-empty string.");
+    throw createCodedError("INVALID_BIN_PATH", "binPath must be a non-empty string.");
   }
   if (!Array.isArray(args)) {
-    throw createJobError("INVALID_ARGS", "args must be an array.");
+    throw createCodedError("INVALID_ARGS", "args must be an array.");
   }
 
   fs.mkdirSync(jobsDir, { recursive: true, mode: 0o700 });
@@ -176,12 +159,12 @@ export function startDetachedJob({
     try {
       fs.closeSync(logFd);
     } catch {
-      void 0;
+      child = child || null;
     }
   }
 
   if (!Number.isInteger(child?.pid)) {
-    throw createJobError("JOB_SPAWN_FAILED", `Failed to spawn detached job "${jobId}".`);
+    throw createCodedError("JOB_SPAWN_FAILED", `Failed to spawn detached job "${jobId}".`);
   }
 
   const safeMeta =
@@ -254,7 +237,7 @@ export function getJobStatus(rootDir, jobId) {
   const metaFile = path.join(getJobsDir(rootDir), `${jobId}.json`);
   const record = readJobRecordSafe(metaFile, jobId);
   if (!record) {
-    throw createJobError("JOB_NOT_FOUND", `Job "${jobId}" was not found.`);
+    throw createCodedError("JOB_NOT_FOUND", `Job "${jobId}" was not found.`);
   }
   return refreshRecord(metaFile, record);
 }
@@ -274,7 +257,7 @@ export function readJobLogs(rootDir, jobId, { tailBytes = DEFAULT_TAIL_BYTES } =
     throw err;
   }
   if (stat.isSymbolicLink() || !stat.isFile()) {
-    throw createJobError("INVALID_JOB_FILE", `Log file for job "${jobId}" is not a regular file.`);
+    throw createCodedError("INVALID_JOB_FILE", `Log file for job "${jobId}" is not a regular file.`);
   }
 
   const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
@@ -298,62 +281,16 @@ export function readJobLogs(rootDir, jobId, { tailBytes = DEFAULT_TAIL_BYTES } =
   }
 }
 
-function terminateProcessTree(pid) {
-  if (!isPidAlive(pid)) return;
-  if (process.platform === "win32") {
-    spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
-      windowsHide: true,
-      stdio: "ignore",
-    });
-    if (isPidAlive(pid)) {
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {
-        return;
-      }
-    }
-    return;
-  }
-
-  try {
-    process.kill(-pid, "SIGTERM");
-  } catch {
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch {
-      return;
-    }
-  }
-
-  const deadline = Date.now() + 500;
-  while (Date.now() < deadline) {
-    if (!isPidAlive(pid)) return;
-    sleepSync(50);
-  }
-
-  if (isPidAlive(pid)) {
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch {
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {
-        return;
-      }
-    }
-  }
-}
-
 export function cancelJob(rootDir, jobId) {
   assertSafeJobId(jobId);
   const metaFile = path.join(getJobsDir(rootDir), `${jobId}.json`);
   const record = readJobRecordSafe(metaFile, jobId);
   if (!record) {
-    throw createJobError("JOB_NOT_FOUND", `Job "${jobId}" was not found.`);
+    throw createCodedError("JOB_NOT_FOUND", `Job "${jobId}" was not found.`);
   }
 
   if (isPidAlive(record.pid)) {
-    terminateProcessTree(record.pid);
+    terminatePidTreeSync(record.pid);
   }
 
   const cancelledAt = record.cancelledAt || new Date().toISOString();
@@ -374,7 +311,7 @@ export class SessionQueue {
 
   enqueue(sessionId, taskFn) {
     if (typeof taskFn !== "function") {
-      throw createJobError("INVALID_TASK", "taskFn must be a function.");
+      throw createCodedError("INVALID_TASK", "taskFn must be a function.");
     }
     const key = String(sessionId ?? "");
     const nextPending = (this._pending.get(key) || 0) + 1;
