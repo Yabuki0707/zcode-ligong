@@ -1,8 +1,10 @@
-# Benchmark Suite (`bench/`)
+# Local Model & Config Comparison Suite (`bench/`)
 
-This directory holds 12 small, reproducible coding-agent tasks for evaluating `zcode-ligong` runs across models, reasoning levels, profiles, and guardrail settings.
+This directory holds 12 small, synthetic coding tasks for comparing your own local ZCode configurations (models, reasoning levels, profiles, token/tool budgets, and path guardrails).
 
-No live model benchmark results are recorded in this repository yet. Numbers depend on the model you select, your local ZCode configuration, and your available quota.
+> **What this suite is (and is not):** `zcode-ligong` is a thin headless wrapper around ZCode's native engine (`zcode.cjs`) — it does not modify the model or replace ZCode's agent loop. Running coding tasks here mainly measures the model and ZCode's built-in harness, not `zcode-ligong` itself. For measured wrapper-layer overhead and speed comparisons against peer projects, see [docs/benchmarks.md](../docs/benchmarks.md).
+
+No live model scores are recorded in this repository. Numbers depend on the model you select, your local ZCode configuration, and your available quota.
 
 ## Tasks (12 Total)
 

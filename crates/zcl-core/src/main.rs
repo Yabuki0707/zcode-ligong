@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use serde::Serialize;
 
 const APP_NAME: &str = "zcl-core";
-const APP_VERSION: &str = "0.1.0";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_STDIN_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Serialize)]

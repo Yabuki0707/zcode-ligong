@@ -53,6 +53,8 @@ Si ya tienes ZCode instalado y con sesión iniciada en tu equipo, delegarle tare
 | Bloqueo de concurrencia por archivo | ❌ | ❌ | **✅** |
 | Dependencias npm en runtime | — | — | **0** |
 
+**Sobrecarga y velocidad medidas**: Comparado localmente frente a `zcode.cjs` (`0.18.4`), `openclaw/acpx` (3.596★), `william0wang/zcode-acp` (128★), `tizerluo/zcode-open-bridge` (21★) y `AkiGarage/ZCode-supervisor` (5★): arranque CLI de ~**211 ms** (frente a ~2,25 s del motor nativo), handshake ACP de ~**201 ms / 49,9 MB** y cero dependencias en runtime. Consulta **[docs/benchmarks.md](docs/benchmarks.md)** para ver las tablas completas, memoria y umbrales de Rust.
+
 ---
 
 ## Inicio rápido

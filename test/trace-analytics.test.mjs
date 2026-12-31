@@ -7,9 +7,11 @@ import { getNativeBackendInfo, isNativeDisabled } from "../src/native.mjs";
 import { computeTraceStats, searchTraces } from "../src/trace.mjs";
 
 const JS_ENV = { ...process.env, ZCODE_LIGONG_NO_RUST: "1" };
+const FORCE_RUST_ENV = { ...process.env, ZCODE_LIGONG_NO_RUST: "", ZCODE_LIGONG_RUST_THRESHOLD_BYTES: "0" };
 const MISSING_BIN_ENV = {
   ...process.env,
   ZCODE_LIGONG_NO_RUST: "",
+  ZCODE_LIGONG_RUST_THRESHOLD_BYTES: "0",
   ZCODE_LIGONG_NATIVE_BIN: path.join(os.tmpdir(), "nonexistent-zcl-core-bin"),
 };
 
@@ -24,14 +26,14 @@ function writeTrace(dir, filename, events, mtimeMs, extraLines = []) {
 
 function assertParitySearch(dir, filters) {
   const jsResult = searchTraces(dir, filters, JS_ENV);
-  const activeResult = searchTraces(dir, filters, process.env);
+  const activeResult = searchTraces(dir, filters, FORCE_RUST_ENV);
   assert.deepEqual(activeResult, jsResult);
   return activeResult;
 }
 
 function assertParityStats(dir, options) {
   const jsResult = computeTraceStats(dir, options, JS_ENV);
-  const activeResult = computeTraceStats(dir, options, process.env);
+  const activeResult = computeTraceStats(dir, options, FORCE_RUST_ENV);
   assert.deepEqual(activeResult, jsResult);
   return activeResult;
 }
@@ -378,5 +380,29 @@ describe("trace search and stats analytics", () => {
 
     const statsFallback = computeTraceStats(tracesDir, { groupBy: "mode" }, MISSING_BIN_ENV);
     assert.deepEqual(statsFallback, computeTraceStats(tracesDir, { groupBy: "mode" }, JS_ENV));
+  });
+
+  test("default small trace threshold matches JS and explicit zero threshold matches Rust", () => {
+    const defaultEnv = { ...process.env, ZCODE_LIGONG_NO_RUST: "" };
+    delete defaultEnv.ZCODE_LIGONG_RUST_THRESHOLD_BYTES;
+    const largeThresholdEnv = {
+      ...process.env,
+      ZCODE_LIGONG_NO_RUST: "",
+      ZCODE_LIGONG_RUST_THRESHOLD_BYTES: "999999999",
+      ZCODE_LIGONG_NATIVE_BIN: path.join(os.tmpdir(), "nonexistent-zcl-core-bin"),
+    };
+
+    assert.deepEqual(
+      searchTraces(tracesDir, { query: "quantum-leap" }, defaultEnv),
+      searchTraces(tracesDir, { query: "quantum-leap" }, JS_ENV)
+    );
+    assert.deepEqual(
+      computeTraceStats(tracesDir, { groupBy: "model" }, largeThresholdEnv),
+      computeTraceStats(tracesDir, { groupBy: "model" }, JS_ENV)
+    );
+    assert.deepEqual(
+      computeTraceStats(tracesDir, { groupBy: "model" }, FORCE_RUST_ENV),
+      computeTraceStats(tracesDir, { groupBy: "model" }, JS_ENV)
+    );
   });
 });

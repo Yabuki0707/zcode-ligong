@@ -53,6 +53,8 @@ If ZCode is already installed and signed in on your machine, delegating tasks to
 | Process-level concurrency lock | ❌ | ❌ | **✅** |
 | Runtime npm dependencies | — | — | **0** |
 
+**Measured overhead and speed**: Benchmarked locally against raw `zcode.cjs` (`0.18.4`), `openclaw/acpx` (3,596★), `william0wang/zcode-acp` (128★), `tizerluo/zcode-open-bridge` (21★), and `AkiGarage/ZCode-supervisor` (5★): ~**211 ms** CLI cold start (vs. ~2.25 s raw engine), ~**201 ms / 49.9 MB** ACP handshake, zero runtime dependencies. See **[docs/benchmarks.md](docs/benchmarks.md)** for full numbers, memory usage, and Rust trace thresholds.
+
 ---
 
 ## How It Works

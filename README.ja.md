@@ -53,6 +53,8 @@
 | 並列制御ロック（レート制限対策） | ❌ | ❌ | **✅** |
 | ランタイム npm 依存 | — | — | **0 個** |
 
+**オーバーヘッドと速度の実測**：`zcode.cjs`（`0.18.4`）、`openclaw/acpx`（3,596★）、`william0wang/zcode-acp`（128★）、`tizerluo/zcode-open-bridge`（21★）、`AkiGarage/ZCode-supervisor`（5★）とのローカル比較で、CLI 起動は約 **211 ms**（素のエンジンは約 2.25 s）、ACP 初期化は約 **201 ms / 49.9 MB**、ランタイム依存は 0 個です。詳細な数値・メモリ使用量・Rust 切替しきい値は **[docs/benchmarks.md](docs/benchmarks.md)** を参照してください。
+
 ---
 
 ## クイックスタート

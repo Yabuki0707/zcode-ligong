@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const COPY_ITEMS = ["package.json", "bin", "src", "scripts", "test"];
+const COPY_ITEMS = ["package.json", "bin", "src", "scripts", "test", "bench"];
 
 const MUTANTS = [
   {

@@ -302,6 +302,34 @@ export function summarizeTrace(events) {
 
 const SUCCEEDED_STATUSES = new Set(["success", "completed", "end_turn", "stop"]);
 const VALID_GROUP_BY = new Set(["model", "profile", "mode"]);
+const DEFAULT_RUST_TRACE_THRESHOLD_BYTES = 8 * 1024 * 1024;
+
+function resolveRustTraceThreshold(env = process.env) {
+  const raw = env?.ZCODE_LIGONG_RUST_THRESHOLD_BYTES;
+  if (raw === undefined || String(raw).trim() === "") {
+    return DEFAULT_RUST_TRACE_THRESHOLD_BYTES;
+  }
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed >= 0) {
+    return Math.floor(parsed);
+  }
+  return DEFAULT_RUST_TRACE_THRESHOLD_BYTES;
+}
+
+function shouldUseNativeForTraces(files, env = process.env) {
+  const threshold = resolveRustTraceThreshold(env);
+  if (threshold === 0) return true;
+  let totalBytes = 0;
+  for (const file of files) {
+    try {
+      totalBytes += fs.statSync(file).size;
+      if (totalBytes >= threshold) return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
 
 function listJsonlFiles(tracesDir) {
   return fs
@@ -430,18 +458,21 @@ export function searchTraces(tracesDir, filters = {}, env = process.env) {
   const sinceMs = typeof opts.sinceMs === "number" && Number.isFinite(opts.sinceMs) ? opts.sinceMs : null;
   const limit = typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0 ? Math.floor(opts.limit) : null;
 
-  const args = ["trace", "search", "--dir", path.resolve(tracesDir)];
-  if (denied) args.push("--denied");
-  if (tool !== null) args.push(`--tool=${tool}`);
-  if (model !== null) args.push(`--model=${model}`);
-  if (status !== null) args.push(`--status=${status}`);
-  if (query !== null) args.push(`--query=${query}`);
-  if (sinceMs !== null) args.push(`--since-ms=${sinceMs}`);
-  if (limit !== null) args.push(`--limit=${limit}`);
+  const files = listJsonlFiles(tracesDir);
+  if (shouldUseNativeForTraces(files, env)) {
+    const args = ["trace", "search", "--dir", path.resolve(tracesDir)];
+    if (denied) args.push("--denied");
+    if (tool !== null) args.push(`--tool=${tool}`);
+    if (model !== null) args.push(`--model=${model}`);
+    if (status !== null) args.push(`--status=${status}`);
+    if (query !== null) args.push(`--query=${query}`);
+    if (sinceMs !== null) args.push(`--since-ms=${sinceMs}`);
+    if (limit !== null) args.push(`--limit=${limit}`);
 
-  const native = runNativeJson(args, { env });
-  if (native.ok && Array.isArray(native.data)) {
-    return native.data;
+    const native = runNativeJson(args, { env });
+    if (native.ok && Array.isArray(native.data)) {
+      return native.data;
+    }
   }
 
   const toolLower = tool !== null ? tool.toLowerCase() : null;
@@ -451,7 +482,7 @@ export function searchTraces(tracesDir, filters = {}, env = process.env) {
   const captureText = queryLower !== null;
 
   const items = [];
-  for (const file of listJsonlFiles(tracesDir)) {
+  for (const file of files) {
     try {
       const scanned = scanTraceRecord(file, sinceMs, captureText);
       if (!scanned) continue;
@@ -504,12 +535,15 @@ export function computeTraceStats(tracesDir, options = {}, env = process.env) {
   }
   const sinceMs = typeof opts.sinceMs === "number" && Number.isFinite(opts.sinceMs) ? opts.sinceMs : null;
 
-  const args = ["trace", "stats", "--dir", path.resolve(tracesDir), `--group-by=${groupBy}`];
-  if (sinceMs !== null) args.push(`--since-ms=${sinceMs}`);
+  const files = listJsonlFiles(tracesDir);
+  if (shouldUseNativeForTraces(files, env)) {
+    const args = ["trace", "stats", "--dir", path.resolve(tracesDir), `--group-by=${groupBy}`];
+    if (sinceMs !== null) args.push(`--since-ms=${sinceMs}`);
 
-  const native = runNativeJson(args, { env });
-  if (native.ok && native.data && typeof native.data === "object") {
-    return native.data;
+    const native = runNativeJson(args, { env });
+    if (native.ok && native.data && typeof native.data === "object") {
+      return native.data;
+    }
   }
 
   let totalRuns = 0;
@@ -525,7 +559,7 @@ export function computeTraceStats(tracesDir, options = {}, env = process.env) {
   let totalDenied = 0;
   const groupMap = new Map();
 
-  for (const file of listJsonlFiles(tracesDir)) {
+  for (const file of files) {
     let scanned;
     try {
       scanned = scanTraceRecord(file, sinceMs, false);

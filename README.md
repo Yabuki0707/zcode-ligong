@@ -53,6 +53,8 @@
 | 并发文件锁防限流 | ❌ | ❌ | **✅** |
 | 运行时第三方依赖 | — | — | **0 个** |
 
+**开销与速度实测**：本机对比原生 `zcode.cjs`（`0.18.4`）、高星 `openclaw/acpx`（3,596★）、`william0wang/zcode-acp`（128★）、`tizerluo/zcode-open-bridge`（21★）和 `AkiGarage/ZCode-supervisor`（5★）：`zcode-ligong` 冷启动约 **211 ms**（原生引擎约 2.25 s）、ACP 握手约 **201 ms / 49.9 MB**、零运行时依赖。完整数据、内存与大轨迹 Rust 加速阈值见 **[docs/benchmarks.md](docs/benchmarks.md)**。
+
 ---
 
 ## 它怎么工作（架构一览）
