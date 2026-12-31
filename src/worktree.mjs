@@ -5,6 +5,7 @@ import path from "node:path";
 import { getDefaultLigongDir } from "./constants.mjs";
 import { matchesPathPatterns, normalizeSlashPath } from "./shared/glob.mjs";
 import { killChildProcessTreeFireAndForget } from "./shared/process.mjs";
+import { SENSITIVE_KEY_RE } from "./shared/redact.mjs";
 import { createCodedError } from "./shared/values.mjs";
 
 export { matchesPathPatterns };
@@ -228,7 +229,7 @@ export function collectWorktreeDiffAudit({
     throw createCodedError("INVALID_WORKTREE_PATH", "worktreePath is required.");
   }
   const ref = String(baseCommit || "").trim();
-  if (!ref || ref.startsWith("-")) {
+  if (!ref || ref.startsWith("-") || ref.includes("..") || ref.includes(":") || /\s/.test(ref)) {
     throw createCodedError("INVALID_BASE_REF", `Invalid baseCommit "${ref}".`);
   }
   const wtDir = path.resolve(worktreePath);
@@ -318,6 +319,16 @@ function createTailBuffer(maxBytes = MAX_GATE_TAIL_BYTES) {
   };
 }
 
+export function sanitizeGateEnv(env = process.env) {
+  const clean = {};
+  for (const [key, value] of Object.entries(env || {})) {
+    if (value === undefined) continue;
+    if (SENSITIVE_KEY_RE.test(key)) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
+
 export function runGateCommand({
   command,
   cwd = process.cwd(),
@@ -328,6 +339,7 @@ export function runGateCommand({
   if (!cmdText) {
     throw createCodedError("INVALID_GATE_COMMAND", "Gate command must be a non-empty string.");
   }
+  const safeEnv = sanitizeGateEnv(env);
 
   return new Promise((resolve) => {
     const startedAt = Date.now();
@@ -354,14 +366,14 @@ export function runGateCommand({
     };
 
     const isWin = process.platform === "win32";
-    const shell = isWin ? env.ComSpec || "cmd.exe" : "/bin/sh";
+    const shell = isWin ? safeEnv.ComSpec || "cmd.exe" : "/bin/sh";
     const args = isWin ? ["/d", "/s", "/c", `"${cmdText}"`] : ["-c", cmdText];
 
     let child;
     try {
       child = spawn(shell, args, {
         cwd,
-        env,
+        env: safeEnv,
         windowsHide: true,
         windowsVerbatimArguments: isWin,
         detached: !isWin,
@@ -396,6 +408,168 @@ export function runGateCommand({
       finish(code);
     });
   });
+}
+
+function formatGitFailure(res) {
+  return (res.error?.message || res.stderr || res.stdout || `exit ${res.status}`).trim();
+}
+
+function assertManagedBranchName(branchName) {
+  const name = String(branchName || "").trim();
+  if (!name || name.startsWith("-") || !name.startsWith(MANAGED_BRANCH_PREFIX)) {
+    throw createCodedError(
+      "INVALID_MANAGED_BRANCH",
+      `Refusing operation on non-managed branch "${branchName}" (must start with "${MANAGED_BRANCH_PREFIX}").`
+    );
+  }
+  if (
+    !/^zcl\/[A-Za-z0-9._-]+$/.test(name) ||
+    name.includes("..") ||
+    name.endsWith(".") ||
+    name.endsWith("/") ||
+    name.toLowerCase().endsWith(".lock")
+  ) {
+    throw createCodedError("INVALID_MANAGED_BRANCH", `Invalid managed branch name "${name}".`);
+  }
+  return name;
+}
+
+export function getManagedWorktreeDiff({
+  cwd = process.cwd(),
+  branchName,
+  baseRef = "HEAD",
+  statOnly = false,
+} = {}) {
+  const info = resolveRepoInfo(cwd);
+  const safeBranch = assertManagedBranchName(branchName);
+  const safeBase = String(baseRef || "HEAD").trim();
+  if (!safeBase || safeBase.startsWith("-") || safeBase.includes("..") || /\s/.test(safeBase)) {
+    throw createCodedError("INVALID_BASE_REF", `Invalid baseRef "${safeBase}".`);
+  }
+  const verifyBranch = runGit(["rev-parse", "--verify", `refs/heads/${safeBranch}^{commit}`], {
+    cwd: info.repoRoot,
+  });
+  if (verifyBranch.status !== 0) {
+    throw createCodedError(
+      "BRANCH_NOT_FOUND",
+      `Managed branch "${safeBranch}" does not exist in "${info.repoRoot}".`
+    );
+  }
+  const verifyBase = runGit(["rev-parse", "--verify", `${safeBase}^{commit}`], {
+    cwd: info.repoRoot,
+  });
+  if (verifyBase.status !== 0) {
+    throw createCodedError(
+      "INVALID_BASE_REF",
+      `Cannot resolve baseRef "${safeBase}" to a commit in "${info.repoRoot}".`
+    );
+  }
+  const baseCommit = verifyBase.stdout.trim();
+  const branchCommit = verifyBranch.stdout.trim();
+  const filesRes = runGit(["diff", "--name-only", "-z", `${baseCommit}...${branchCommit}`], {
+    cwd: info.repoRoot,
+  });
+  if (filesRes.status !== 0) {
+    throw createCodedError(
+      "GIT_DIFF_FAILED",
+      `Failed to diff "${safeBranch}" against "${safeBase}": ${formatGitFailure(filesRes)}`
+    );
+  }
+  const statRes = runGit(["diff", "--stat", `${baseCommit}...${branchCommit}`], {
+    cwd: info.repoRoot,
+  });
+  if (statRes.status !== 0) {
+    throw createCodedError(
+      "GIT_DIFF_FAILED",
+      `Failed to collect diff stat: ${formatGitFailure(statRes)}`
+    );
+  }
+  let patch = "";
+  if (!statOnly) {
+    const patchRes = runGit(["diff", `${baseCommit}...${branchCommit}`], {
+      cwd: info.repoRoot,
+    });
+    if (patchRes.status !== 0) {
+      throw createCodedError(
+        "GIT_DIFF_FAILED",
+        `Failed to collect patch diff: ${formatGitFailure(patchRes)}`
+      );
+    }
+    patch = patchRes.stdout || "";
+  }
+  return {
+    repoRoot: info.repoRoot,
+    branchName: safeBranch,
+    baseRef: safeBase,
+    baseCommit,
+    branchCommit,
+    changedFiles: dedupeNormalizedPaths(splitNullSeparated(filesRes.stdout)),
+    diffStat: (statRes.stdout || "").trim(),
+    patch,
+  };
+}
+
+export function applyManagedWorktreeBranch({
+  cwd = process.cwd(),
+  branchName,
+  deleteBranch = false,
+} = {}) {
+  const info = resolveRepoInfo(cwd);
+  const safeBranch = assertManagedBranchName(branchName);
+  const symRef = runGit(["symbolic-ref", "-q", "HEAD"], { cwd: info.repoRoot });
+  if (symRef.status !== 0) {
+    throw createCodedError(
+      "DETACHED_HEAD",
+      `Refusing to apply "${safeBranch}" onto a detached HEAD in "${info.repoRoot}". Checkout a branch first.`
+    );
+  }
+  if (info.dirtySource) {
+    throw createCodedError(
+      "DIRTY_WORKING_TREE",
+      `Refusing to apply "${safeBranch}" onto a dirty working tree in "${info.repoRoot}". Commit or stash changes first.`
+    );
+  }
+  const verifyBranch = runGit(["rev-parse", "--verify", `refs/heads/${safeBranch}^{commit}`], {
+    cwd: info.repoRoot,
+  });
+  if (verifyBranch.status !== 0) {
+    throw createCodedError(
+      "BRANCH_NOT_FOUND",
+      `Managed branch "${safeBranch}" does not exist in "${info.repoRoot}".`
+    );
+  }
+  const branchCommit = verifyBranch.stdout.trim();
+  const mergeRes = runGit(["merge", "--no-ff", "-m", `Merge branch '${safeBranch}'`, branchCommit], {
+    cwd: info.repoRoot,
+  });
+  if (mergeRes.status !== 0) {
+    const abortRes = runGit(["merge", "--abort"], { cwd: info.repoRoot });
+    const abortNote = abortRes.status === 0 ? "merge aborted" : `merge abort failed: ${formatGitFailure(abortRes)}`;
+    throw createCodedError(
+      "MERGE_FAILED",
+      `Failed to merge "${safeBranch}" cleanly (${abortNote}): ${formatGitFailure(mergeRes)}`
+    );
+  }
+  let deletedBranch = false;
+  let deleteBranchError = null;
+  if (deleteBranch) {
+    const delRes = runGit(["branch", "-d", "--", safeBranch], { cwd: info.repoRoot });
+    if (delRes.status === 0) {
+      deletedBranch = true;
+    } else {
+      deleteBranchError = formatGitFailure(delRes);
+    }
+  }
+  const headAfter = runGit(["rev-parse", "HEAD"], { cwd: info.repoRoot });
+  return {
+    ok: true,
+    repoRoot: info.repoRoot,
+    branchName: safeBranch,
+    mergedCommit: headAfter.status === 0 ? headAfter.stdout.trim() : null,
+    deletedBranch,
+    ...(deleteBranchError ? { deleteBranchError } : {}),
+    output: (mergeRes.stdout || "").trim(),
+  };
 }
 
 export function cleanupManagedWorktree({
@@ -433,18 +607,18 @@ export function cleanupManagedWorktree({
   }
 
   if (!keepBranch && branchName && resolvedRepo) {
-    if (!branchName.startsWith(MANAGED_BRANCH_PREFIX)) {
-      errors.push(
-        `Refusing to delete non-managed branch "${branchName}" (must start with "${MANAGED_BRANCH_PREFIX}").`
-      );
-    } else {
-      const branchRes = runGit(["branch", "-D", branchName], { cwd: resolvedRepo });
+    let validBranch = null;
+    try {
+      validBranch = assertManagedBranchName(branchName);
+    } catch (err) {
+      errors.push(err.message);
+    }
+    if (validBranch) {
+      const branchRes = runGit(["branch", "-D", "--", validBranch], { cwd: resolvedRepo });
       if (branchRes.status === 0) {
         removedBranch = true;
       } else {
-        errors.push(
-          `Failed to delete branch "${branchName}": ${(branchRes.stderr || branchRes.stdout || "").trim()}`
-        );
+        errors.push(`Failed to delete branch "${validBranch}": ${formatGitFailure(branchRes)}`);
       }
     }
   }
