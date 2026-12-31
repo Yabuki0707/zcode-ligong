@@ -299,3 +299,317 @@ export function summarizeTrace(events) {
     stopReason: end?.stopReason ?? (errors.length > 0 ? "error" : "incomplete"),
   };
 }
+
+const SUCCEEDED_STATUSES = new Set(["success", "completed", "end_turn", "stop"]);
+const VALID_GROUP_BY = new Set(["model", "profile", "mode"]);
+
+function listJsonlFiles(tracesDir) {
+  return fs
+    .readdirSync(tracesDir)
+    .filter((f) => f.endsWith(".jsonl"))
+    .map((f) => path.join(tracesDir, f))
+    .filter((f) => {
+      try {
+        return fs.lstatSync(f).isFile();
+      } catch {
+        return false;
+      }
+    });
+}
+
+function classifyTraceStatus(status) {
+  const lower = String(status ?? "").toLowerCase();
+  if (SUCCEEDED_STATUSES.has(lower)) return 1;
+  if (lower === "error" || lower.startsWith("max_") || lower.includes("fail") || lower.includes("cancel")) {
+    return 2;
+  }
+  return 0;
+}
+
+function extractTokenCount(usage, keys) {
+  if (!usage || typeof usage !== "object") return 0;
+  for (const key of keys) {
+    const val = usage[key];
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+      return Math.trunc(val);
+    }
+  }
+  return 0;
+}
+
+function calcCacheHitRate(cacheRead, input) {
+  return input > 0 ? Math.round((cacheRead / input) * 10000) / 10000 : 0;
+}
+
+function calcAvgDuration(sum, count) {
+  return count > 0 ? Math.round(sum / count) : null;
+}
+
+function utf16Prefix(str, maxUnits) {
+  if (str.length <= maxUnits) return str;
+  const code = str.charCodeAt(maxUnits - 1);
+  if (code >= 0xd800 && code <= 0xdbff) {
+    return str.slice(0, maxUnits - 1);
+  }
+  return str.slice(0, maxUnits);
+}
+
+function scanTraceRecord(file, sinceMs, captureText) {
+  const stat = fs.statSync(file);
+  const mtimeMs = stat.mtime.getTime();
+  if (sinceMs !== null && mtimeMs < sinceMs) return null;
+  const events = readTraceEvents(file);
+  const sessionEv = events.find((e) => e.type === "session");
+  const endEv = [...events].reverse().find((e) => e.type === "turn_end");
+  const errEv = [...events].reverse().find((e) => e.type === "error");
+  let toolCount = 0;
+  let deniedCount = 0;
+  let thinkingChars = 0;
+  const tools = [];
+  const seenTools = new Set();
+  let reasoning = "";
+  let response = "";
+  for (const e of events) {
+    if (e.type === "tool_start") {
+      toolCount += 1;
+      const name = typeof e.name === "string" && e.name ? e.name : "unknown";
+      if (!seenTools.has(name)) {
+        seenTools.add(name);
+        tools.push(name);
+      }
+    } else if (e.type === "permission" && e.decision === "deny") {
+      deniedCount += 1;
+    } else if (e.type === "thinking") {
+      thinkingChars += String(e.delta || e.text || "").length;
+      if (captureText) reasoning += e.delta ?? e.text ?? "";
+    } else if (captureText && e.type === "text_delta") {
+      response += e.delta ?? "";
+    }
+  }
+  if (captureText) {
+    if (!reasoning && endEv?.reasoning) reasoning = String(endEv.reasoning);
+    if (!response && endEv?.response) response = String(endEv.response);
+  }
+  const sessionId =
+    typeof sessionEv?.sessionId === "string" && sessionEv.sessionId
+      ? sessionEv.sessionId
+      : path.basename(file, ".jsonl");
+  const prompt = typeof sessionEv?.prompt === "string" && sessionEv.prompt ? sessionEv.prompt : "";
+  return {
+    item: {
+      sessionId,
+      file,
+      mtime: stat.mtime.toISOString(),
+      sizeBytes: stat.size,
+      mode: typeof sessionEv?.mode === "string" && sessionEv.mode ? sessionEv.mode : null,
+      model: typeof sessionEv?.model === "string" && sessionEv.model ? sessionEv.model : null,
+      profile: typeof sessionEv?.profile === "string" && sessionEv.profile ? sessionEv.profile : null,
+      status: endEv ? (typeof endEv.stopReason === "string" && endEv.stopReason ? endEv.stopReason : "completed") : errEv ? "error" : "incomplete",
+      durationMs: endEv?.durationMs ?? null,
+      usage: endEv?.usage ?? null,
+      toolCount,
+      deniedCount,
+      thinkingChars,
+      promptPreview: prompt ? utf16Prefix(prompt, 80) : null,
+      tools,
+    },
+    prompt,
+    reasoning,
+    response,
+  };
+}
+
+export function searchTraces(tracesDir, filters = {}, env = process.env) {
+  if (!fs.existsSync(tracesDir)) return [];
+  const opts = filters && typeof filters === "object" ? filters : {};
+  const denied = opts.denied === true;
+  const tool = typeof opts.tool === "string" && opts.tool.length > 0 ? opts.tool : null;
+  const model = typeof opts.model === "string" && opts.model.length > 0 ? opts.model : null;
+  const status = typeof opts.status === "string" && opts.status.length > 0 ? opts.status : null;
+  const query = typeof opts.query === "string" && opts.query.length > 0 ? opts.query : null;
+  const sinceMs = typeof opts.sinceMs === "number" && Number.isFinite(opts.sinceMs) ? opts.sinceMs : null;
+  const limit = typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0 ? Math.floor(opts.limit) : null;
+
+  const args = ["trace", "search", "--dir", path.resolve(tracesDir)];
+  if (denied) args.push("--denied");
+  if (tool !== null) args.push(`--tool=${tool}`);
+  if (model !== null) args.push(`--model=${model}`);
+  if (status !== null) args.push(`--status=${status}`);
+  if (query !== null) args.push(`--query=${query}`);
+  if (sinceMs !== null) args.push(`--since-ms=${sinceMs}`);
+  if (limit !== null) args.push(`--limit=${limit}`);
+
+  const native = runNativeJson(args, { env });
+  if (native.ok && Array.isArray(native.data)) {
+    return native.data;
+  }
+
+  const toolLower = tool !== null ? tool.toLowerCase() : null;
+  const modelLower = model !== null ? model.toLowerCase() : null;
+  const statusLower = status !== null ? status.toLowerCase() : null;
+  const queryLower = query !== null ? query.toLowerCase() : null;
+  const captureText = queryLower !== null;
+
+  const items = [];
+  for (const file of listJsonlFiles(tracesDir)) {
+    try {
+      const scanned = scanTraceRecord(file, sinceMs, captureText);
+      if (!scanned) continue;
+      const { item } = scanned;
+      if (denied && item.deniedCount === 0) continue;
+      if (toolLower !== null && !item.tools.some((t) => t.toLowerCase() === toolLower)) continue;
+      if (modelLower !== null && !(item.model && item.model.toLowerCase().includes(modelLower))) continue;
+      if (statusLower !== null && item.status.toLowerCase() !== statusLower) continue;
+      if (queryLower !== null) {
+        const matched =
+          scanned.prompt.toLowerCase().includes(queryLower) ||
+          scanned.response.toLowerCase().includes(queryLower) ||
+          scanned.reasoning.toLowerCase().includes(queryLower) ||
+          item.sessionId.toLowerCase().includes(queryLower);
+        if (!matched) continue;
+      }
+      items.push(item);
+    } catch {
+      continue;
+    }
+  }
+
+  items.sort((a, b) =>
+    a.mtime < b.mtime ? 1 : a.mtime > b.mtime ? -1 : a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0
+  );
+  return limit !== null ? items.slice(0, limit) : items;
+}
+
+export function computeTraceStats(tracesDir, options = {}, env = process.env) {
+  const opts = options && typeof options === "object" ? options : {};
+  const groupBy = opts.groupBy === undefined || opts.groupBy === null ? "model" : String(opts.groupBy);
+  if (!VALID_GROUP_BY.has(groupBy)) {
+    throw new Error(`Invalid groupBy "${groupBy}". Use: model | profile | mode`);
+  }
+  if (!fs.existsSync(tracesDir)) {
+    return {
+      totalRuns: 0,
+      succeeded: 0,
+      failed: 0,
+      incomplete: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalCacheReadTokens: 0,
+      cacheHitRate: 0,
+      avgDurationMs: null,
+      totalToolCalls: 0,
+      totalDenied: 0,
+      groups: [],
+    };
+  }
+  const sinceMs = typeof opts.sinceMs === "number" && Number.isFinite(opts.sinceMs) ? opts.sinceMs : null;
+
+  const args = ["trace", "stats", "--dir", path.resolve(tracesDir), `--group-by=${groupBy}`];
+  if (sinceMs !== null) args.push(`--since-ms=${sinceMs}`);
+
+  const native = runNativeJson(args, { env });
+  if (native.ok && native.data && typeof native.data === "object") {
+    return native.data;
+  }
+
+  let totalRuns = 0;
+  let succeeded = 0;
+  let failed = 0;
+  let incomplete = 0;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCacheReadTokens = 0;
+  let totalDurationSum = 0;
+  let totalDurationCount = 0;
+  let totalToolCalls = 0;
+  let totalDenied = 0;
+  const groupMap = new Map();
+
+  for (const file of listJsonlFiles(tracesDir)) {
+    let scanned;
+    try {
+      scanned = scanTraceRecord(file, sinceMs, false);
+    } catch {
+      continue;
+    }
+    if (!scanned) continue;
+    const { item } = scanned;
+    totalRuns += 1;
+    const bucket = classifyTraceStatus(item.status);
+    if (bucket === 1) succeeded += 1;
+    else if (bucket === 2) failed += 1;
+    else incomplete += 1;
+
+    const input = extractTokenCount(item.usage, ["inputTokens", "input_tokens"]);
+    const output = extractTokenCount(item.usage, ["outputTokens", "output_tokens"]);
+    const cacheRead = extractTokenCount(item.usage, ["cacheReadTokens", "cache_read_tokens", "cachedInputTokens"]);
+    totalInputTokens += input;
+    totalOutputTokens += output;
+    totalCacheReadTokens += cacheRead;
+    totalToolCalls += item.toolCount;
+    totalDenied += item.deniedCount;
+
+    const dur = typeof item.durationMs === "number" && Number.isFinite(item.durationMs) ? item.durationMs : null;
+    if (dur !== null) {
+      totalDurationSum += dur;
+      totalDurationCount += 1;
+    }
+
+    const rawKey = item[groupBy];
+    const key = typeof rawKey === "string" && rawKey.length > 0 ? rawKey : "unset";
+    let entry = groupMap.get(key);
+    if (!entry) {
+      entry = {
+        key,
+        runs: 0,
+        succeeded: 0,
+        failed: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        durationSum: 0,
+        durationCount: 0,
+      };
+      groupMap.set(key, entry);
+    }
+    entry.runs += 1;
+    if (bucket === 1) entry.succeeded += 1;
+    else if (bucket === 2) entry.failed += 1;
+    entry.inputTokens += input;
+    entry.outputTokens += output;
+    entry.cacheReadTokens += cacheRead;
+    if (dur !== null) {
+      entry.durationSum += dur;
+      entry.durationCount += 1;
+    }
+  }
+
+  const groups = [...groupMap.values()]
+    .map((g) => ({
+      key: g.key,
+      runs: g.runs,
+      succeeded: g.succeeded,
+      failed: g.failed,
+      inputTokens: g.inputTokens,
+      outputTokens: g.outputTokens,
+      cacheReadTokens: g.cacheReadTokens,
+      cacheHitRate: calcCacheHitRate(g.cacheReadTokens, g.inputTokens),
+      avgDurationMs: calcAvgDuration(g.durationSum, g.durationCount),
+    }))
+    .sort((a, b) => (b.runs !== a.runs ? b.runs - a.runs : a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+
+  return {
+    totalRuns,
+    succeeded,
+    failed,
+    incomplete,
+    totalInputTokens,
+    totalOutputTokens,
+    totalCacheReadTokens,
+    cacheHitRate: calcCacheHitRate(totalCacheReadTokens, totalInputTokens),
+    avgDurationMs: calcAvgDuration(totalDurationSum, totalDurationCount),
+    totalToolCalls,
+    totalDenied,
+    groups,
+  };
+}

@@ -1,15 +1,46 @@
 import fs from "node:fs";
 import { APP_NAME, APP_VERSION, VALID_OUTPUTS, VALID_REASONING_LEVELS } from "./constants.mjs";
-import { writeDefaultConfig } from "./config.mjs";
+import { resolveEffectiveConfig, writeDefaultConfig } from "./config.mjs";
 import { detectStaleBaseUrl } from "./env.mjs";
 import { getNativeBackendInfo } from "./native.mjs";
+import { startMcpServer } from "./mcp.mjs";
 import { formatModelString } from "./paths.mjs";
 import { resolveRuntimeContext, runPrompt } from "./runner.mjs";
-import { listTraces, redactSecrets, resolveTraceFile, summarizeTraceFromFile } from "./trace.mjs";
+import {
+  computeTraceStats,
+  listTraces,
+  redactSecrets,
+  resolveTraceFile,
+  searchTraces,
+  summarizeTraceFromFile,
+} from "./trace.mjs";
 
 const MAX_TIMEOUT_SEC = 2147483;
 const MAX_STDIN_BYTES = 10 * 1024 * 1024;
-const KNOWN_COMMANDS = new Set(["run", "doctor", "models", "config", "trace", "sessions", "inspect"]);
+const KNOWN_COMMANDS = new Set(["run", "doctor", "models", "config", "trace", "sessions", "inspect", "mcp"]);
+const VALID_GROUP_BY = new Set(["model", "profile", "mode"]);
+const DURATION_UNITS_MS = {
+  ms: 1,
+  s: 1000,
+  m: 60 * 1000,
+  h: 60 * 60 * 1000,
+  d: 24 * 60 * 60 * 1000,
+};
+
+export function parseDurationMs(raw) {
+  const s = String(raw || "").trim();
+  const m = s.match(/^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/i);
+  if (!m) {
+    throw new Error(`Invalid duration "${raw}". Use e.g. 30m, 24h, 7d, 45s.`);
+  }
+  const value = Number(m[1]);
+  const unit = m[2].toLowerCase();
+  const ms = Math.round(value * DURATION_UNITS_MS[unit]);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    throw new Error(`Invalid positive duration "${raw}".`);
+  }
+  return ms;
+}
 
 const HELP_TEXT = `${APP_NAME} ${APP_VERSION}
 Headless agent-oriented CLI for ZCode with isolated sessions and thinking/tool auditing.
@@ -18,11 +49,14 @@ Usage:
   ${APP_NAME} [run] -p <text|-> [options]
   ${APP_NAME} trace list [--json]
   ${APP_NAME} trace show <sessionId> [--thinking-only] [--tools-only] [--json]
+  ${APP_NAME} trace search [--denied] [--tool <name>] [--model <substr>] [--status <status>] [--query <substr>] [--since <dur>] [--limit <n>] [--json]
+  ${APP_NAME} trace stats [--since <dur>] [--group-by <model|profile|mode>] [--json]
   ${APP_NAME} inspect <sessionId> [--json]
   ${APP_NAME} sessions list [--json]
   ${APP_NAME} config <init|show|path> [--force]
   ${APP_NAME} models [--json]
   ${APP_NAME} doctor [--json]
+  ${APP_NAME} mcp             [Auxiliary / NOT recommended] Stdio MCP server for special clients
 
 Run options:
   -p, --prompt <text|->       Prompt text, or "-" to read from stdin
@@ -34,8 +68,14 @@ Run options:
       --output <fmt>          text | json | jsonl (default: text)
       --show-thinking         Stream thinking deltas to stderr in text mode
       --resume <sessionId>    Resume an existing session
+      --slot <name>           Isolated parallel slot name (separate lock & session DB)
+      --max-tool-calls <n>    Circuit breaker: max tool calls per run (exit code 3)
+      --max-tokens <n>        Circuit breaker: max usage tokens per run (exit code 3)
+      --expect-json           Validate JSON response with one automatic repair turn
       --allow-tools <list>    Comma-separated tool allowlist
       --deny-tools <list>     Comma-separated tool denylist
+      --allow-paths <list>    Comma-separated file path allowlist (globs/prefixes)
+      --deny-paths <list>     Comma-separated file path denylist (globs/prefixes)
       --deny-cmd <pattern>    Deny Bash/shell commands matching regex (repeatable)
       --timeout <seconds>     Turn timeout in seconds (default: 300, max: ${MAX_TIMEOUT_SEC})
       --engine <path>         Custom ZCode CLI bundle path (.cjs)
@@ -46,6 +86,11 @@ Run options:
       --trust-project-config  Allow repos containing zcode.json / .zcode/config.json
   -h, --help                  Show help
   -v, --version               Show version
+
+Note on MCP:
+  "${APP_NAME} mcp" is auxiliary support only (NOT recommended). Prefer invoking
+  "${APP_NAME}" directly via CLI + JSONL + integrations/zcode-ligong/SKILL.md.
+  Use "mcp" only for special clients that cannot run CLI commands directly.
 `;
 
 const FLAG_SPECS = {
@@ -61,6 +106,8 @@ const FLAG_SPECS = {
   "--tools-only": { key: "toolsOnly", kind: "bool", value: true },
   "--json": { key: "json", kind: "bool", value: true },
   "--force": { key: "force", kind: "bool", value: true },
+  "--expect-json": { key: "expectJson", kind: "bool", value: true },
+  "--denied": { key: "denied", kind: "bool", value: true },
   "-p": { key: "prompt", kind: "string" },
   "--prompt": { key: "prompt", kind: "string" },
   "--cwd": { key: "cwd", kind: "string" },
@@ -70,13 +117,24 @@ const FLAG_SPECS = {
   "--profile": { key: "profile", kind: "string" },
   "--output": { key: "output", kind: "string" },
   "--resume": { key: "resume", kind: "string" },
+  "--slot": { key: "slot", kind: "string" },
+  "--max-tool-calls": { key: "maxToolCalls", kind: "number" },
+  "--max-tokens": { key: "maxTokens", kind: "number" },
   "--allow-tools": { key: "allowTools", kind: "csv" },
   "--deny-tools": { key: "denyTools", kind: "csv" },
+  "--allow-paths": { key: "allowPaths", kind: "csv" },
+  "--deny-paths": { key: "denyPaths", kind: "csv" },
   "--deny-cmd": { key: "denyCommandPatterns", kind: "list" },
   "--timeout": { key: "timeout", kind: "number" },
   "--engine": { key: "engine", kind: "string" },
   "--builtin-config": { key: "builtinConfig", kind: "string" },
   "--config": { key: "config", kind: "string" },
+  "--tool": { key: "tool", kind: "string" },
+  "--status": { key: "status", kind: "string" },
+  "--query": { key: "query", kind: "string" },
+  "--since": { key: "since", kind: "string" },
+  "--limit": { key: "limit", kind: "number" },
+  "--group-by": { key: "groupBy", kind: "string" },
 };
 
 function splitCsv(raw) {
@@ -324,8 +382,8 @@ function printTraceSummary(summary, opts) {
 }
 
 function handleTraceOrSessions(cmd, sub, arg, opts) {
-  const ctx = resolveRuntimeContext({ cli: opts });
-  const tracesDir = ctx.cfg.ligongPaths.tracesDir;
+  const cfg = resolveEffectiveConfig({ cli: { config: opts.config } });
+  const tracesDir = cfg.ligongPaths.tracesDir;
   const action = cmd === "inspect" ? "show" : sub || "list";
   const target = cmd === "inspect" ? sub : arg;
 
@@ -367,7 +425,82 @@ function handleTraceOrSessions(cmd, sub, arg, opts) {
     return 0;
   }
 
-  throw new Error(`Unknown ${cmd} subcommand: ${action}. Use list | show.`);
+  if (action === "search" && cmd === "trace") {
+    const sinceMs = opts.since ? Date.now() - parseDurationMs(opts.since) : undefined;
+    if (opts.limit !== undefined && (!Number.isInteger(opts.limit) || opts.limit <= 0)) {
+      throw new Error(`Invalid --limit value: ${opts.limit} (must be a positive integer).`);
+    }
+    const items = searchTraces(
+      tracesDir,
+      {
+        denied: Boolean(opts.denied),
+        tool: opts.tool,
+        model: opts.model,
+        status: opts.status,
+        query: opts.query,
+        sinceMs,
+        limit: opts.limit,
+      },
+      process.env
+    );
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(items, null, 2) + "\n");
+      return 0;
+    }
+    if (items.length === 0) {
+      process.stdout.write("No matching traces found.\n");
+      return 0;
+    }
+    for (const it of items) {
+      process.stdout.write(
+        `${it.sessionId}  ${String(it.status || "-").padEnd(10)}  ${String(it.mode || "-").padEnd(7)}  tools=${it.toolCount}  denied=${it.deniedCount}  think=${it.thinkingChars}  ${it.model || "-"}\n`
+      );
+    }
+    return 0;
+  }
+
+  if (action === "stats" && cmd === "trace") {
+    const sinceMs = opts.since ? Date.now() - parseDurationMs(opts.since) : undefined;
+    if (opts.groupBy && !VALID_GROUP_BY.has(opts.groupBy)) {
+      throw new Error(`Invalid --group-by value "${opts.groupBy}". Allowed: model, profile, mode.`);
+    }
+    const stats = computeTraceStats(
+      tracesDir,
+      {
+        sinceMs,
+        groupBy: opts.groupBy,
+      },
+      process.env
+    );
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(stats, null, 2) + "\n");
+      return 0;
+    }
+    const hitPct = `${Math.round((stats.cacheHitRate || 0) * 1000) / 10}%`;
+    const lines = [
+      `Runs:       ${stats.totalRuns} (succeeded=${stats.succeeded}, failed=${stats.failed}, incomplete=${stats.incomplete})`,
+      `Tokens:     in=${stats.totalInputTokens} out=${stats.totalOutputTokens} cacheRead=${stats.totalCacheReadTokens} (hit=${hitPct})`,
+      `AvgDur:     ${Math.round(stats.avgDurationMs || 0)}ms`,
+      `ToolCalls:  ${stats.totalToolCalls} (denied=${stats.totalDenied})`,
+    ];
+    if (Array.isArray(stats.groups) && stats.groups.length > 0) {
+      lines.push("", `--- By ${opts.groupBy || "model"} ---`);
+      for (const g of stats.groups) {
+        const gHit = `${Math.round((g.cacheHitRate || 0) * 1000) / 10}%`;
+        lines.push(
+          `${String(g.key).padEnd(28)}  runs=${g.runs}  ok=${g.succeeded}  fail=${g.failed}  in=${g.inputTokens}  out=${g.outputTokens}  hit=${gHit}  avg=${Math.round(g.avgDurationMs || 0)}ms`
+        );
+      }
+    }
+    process.stdout.write(lines.join("\n") + "\n");
+    return 0;
+  }
+
+  throw new Error(
+    cmd === "trace"
+      ? `Unknown trace subcommand: ${action}. Use list | show | search | stats.`
+      : `Unknown ${cmd} subcommand: ${action}. Use list | show.`
+  );
 }
 
 export async function main(argv = process.argv.slice(2)) {
@@ -392,6 +525,12 @@ export async function main(argv = process.argv.slice(2)) {
     if (opts.timeout !== undefined && (!Number.isFinite(opts.timeout) || opts.timeout <= 0 || opts.timeout > MAX_TIMEOUT_SEC)) {
       throw new Error(`Invalid --timeout value: ${opts.timeout} (must be between 1 and ${MAX_TIMEOUT_SEC})`);
     }
+    if (opts.maxToolCalls !== undefined && (!Number.isInteger(opts.maxToolCalls) || opts.maxToolCalls <= 0)) {
+      throw new Error(`Invalid --max-tool-calls value: ${opts.maxToolCalls} (must be a positive integer)`);
+    }
+    if (opts.maxTokens !== undefined && (!Number.isInteger(opts.maxTokens) || opts.maxTokens <= 0)) {
+      throw new Error(`Invalid --max-tokens value: ${opts.maxTokens} (must be a positive integer)`);
+    }
 
     const first = positionals[0];
     if (first && !KNOWN_COMMANDS.has(first) && !afterDoubleDash && opts.prompt === undefined) {
@@ -402,6 +541,10 @@ export async function main(argv = process.argv.slice(2)) {
     if (cmd === "doctor") return handleDoctor(opts);
     if (cmd === "models") return handleModels(opts);
     if (cmd === "config") return handleConfig(positionals[1], opts);
+    if (cmd === "mcp") {
+      await startMcpServer();
+      return 0;
+    }
     if (cmd === "trace" || cmd === "sessions" || cmd === "inspect") {
       return handleTraceOrSessions(cmd, positionals[1], positionals[2], opts);
     }

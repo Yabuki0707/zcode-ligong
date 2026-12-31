@@ -17,9 +17,14 @@ const DATA_SCAN_FILES = [
   path.join("crates", "zcl-core", "Cargo.toml"),
   path.join("profiles", "examples.json"),
   path.join(".github", "workflows", "ci.yml"),
+  path.join(".github", "workflows", "release.yml"),
   path.join("docs", "architecture.md"),
   path.join("docs", "protocol.md"),
   path.join("docs", "subagent-guide.md"),
+  path.join("integrations", "README.md"),
+  path.join("integrations", "zcode-ligong", "SKILL.md"),
+  path.join("integrations", "workflows", "auto-review.md"),
+  path.join("integrations", "workflows", "parallel-explore.md"),
 ];
 
 const SECRET_PATTERNS = [

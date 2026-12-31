@@ -44,5 +44,14 @@ export function formatErrorHint(error) {
   if (/PROJECT_CONFIG_REFUSED/i.test(String(error?.code || ""))) {
     return "Target repo contains zcode.json or .zcode/config.json. Pass --trust-project-config only for trusted repos.";
   }
+  if (error?.code === "MAX_TOOL_CALLS_EXCEEDED") {
+    return "Raise --max-tool-calls or narrow the prompt scope.";
+  }
+  if (error?.code === "MAX_TOKENS_EXCEEDED") {
+    return "Raise --max-tokens or reduce prompt/context size.";
+  }
+  if (error?.code === "INVALID_JSON_OUTPUT") {
+    return "Model did not return valid JSON after automatic repair turn.";
+  }
   return null;
 }

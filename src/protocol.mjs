@@ -29,11 +29,37 @@ function extractBlockText(content) {
   return { text, reasoning };
 }
 
+function extractUsageTokens(usage) {
+  if (!usage || typeof usage !== "object") return 0;
+  const input = Number(usage.inputTokens ?? usage.input_tokens ?? usage.promptTokens ?? usage.prompt_tokens ?? 0);
+  const output = Number(usage.outputTokens ?? usage.output_tokens ?? usage.completionTokens ?? usage.completion_tokens ?? 0);
+  const safeIn = Number.isFinite(input) && input > 0 ? input : 0;
+  const safeOut = Number.isFinite(output) && output > 0 ? output : 0;
+  if (safeIn + safeOut > 0) return safeIn + safeOut;
+  const total = Number(usage.totalTokens ?? usage.total_tokens ?? 0);
+  return Number.isFinite(total) && total > 0 ? total : 0;
+}
+
+function checkTokenLimit(state, usage) {
+  if (!usage) return false;
+  state.usage = usage;
+  if (state.maxTokens !== null && state.maxTokens !== undefined) {
+    const total = extractUsageTokens(usage);
+    if (total > state.maxTokens) {
+      state.abort("MAX_TOKENS_EXCEEDED", `Token limit exceeded (${total} > max=${state.maxTokens}).`);
+      return true;
+    }
+  }
+  return false;
+}
+
 function handleSessionEvent(params, state, emit) {
+  if (state.aborted) return;
   const eventType = String(params?.type ?? "");
   const p = params?.payload ?? {};
 
   if (eventType === "model.streaming") {
+    if (checkTokenLimit(state, p.usage)) return;
     const kind = String(p.kind || p.chunkType || p.partType || "");
     const rawDelta = p.delta ?? p.text ?? p.content;
     if (typeof rawDelta === "string" && rawDelta.length > 0) {
@@ -69,6 +95,11 @@ function handleSessionEvent(params, state, emit) {
 
   const combinedKind = `${eventType} ${p.kind ?? ""}`.trim();
   if (/tool[._-]?(call[._-]?)?(start|begin|invoked|requested)/i.test(combinedKind)) {
+    if (state.maxToolCalls !== null && state.maxToolCalls !== undefined && state.toolCallCount >= state.maxToolCalls) {
+      state.abort("MAX_TOOL_CALLS_EXCEEDED", `Tool call limit exceeded (max=${state.maxToolCalls}).`);
+      return;
+    }
+    state.toolCallCount += 1;
     const callId = p.toolCallId || p.callId || p.id || `tool_${++state.toolSeq}`;
     const name = p.toolName || p.tool_name || p.name || p.tool || "unknown";
     const input = p.input ?? p.args ?? p.arguments ?? null;
@@ -103,7 +134,7 @@ function handleSessionEvent(params, state, emit) {
     if (typeof p.reasoning === "string" && p.reasoning && !state.reasoning) {
       state.reasoning = p.reasoning;
     }
-    if (p.usage) state.usage = p.usage;
+    if (checkTokenLimit(state, p.usage)) return;
     if (p.stopReason) state.stopReason = p.stopReason;
     if (p.modelSelection && !state.resolvedModel) {
       state.resolvedModel = p.modelSelection;
@@ -120,7 +151,7 @@ function handleSessionEvent(params, state, emit) {
     if (typeof p.reasoning === "string" && p.reasoning && !state.reasoning) {
       state.reasoning = p.reasoning;
     }
-    if (p.usage) state.usage = p.usage;
+    if (checkTokenLimit(state, p.usage)) return;
     if (p.duration !== undefined) state.turnDurationMs = p.duration;
     state.stopReason = p.resultType || state.stopReason || "success";
     if (/fail|error|cancel/i.test(String(p.resultType || ""))) {
@@ -236,6 +267,8 @@ export class ZCodeAppServerClient {
     mode = "plan",
     allowTools = [],
     denyTools = [],
+    allowPaths = [],
+    denyPaths = [],
     denyCommandPatterns = [],
     nativeSearchEnhancementsEnabled = false,
     onEvent = () => {},
@@ -248,6 +281,8 @@ export class ZCodeAppServerClient {
     this.mode = mode;
     this.allowTools = allowTools;
     this.denyTools = denyTools;
+    this.allowPaths = allowPaths;
+    this.denyPaths = denyPaths;
     this.denyCommandPatterns = denyCommandPatterns;
     this.nativeSearchEnhancementsEnabled = nativeSearchEnhancementsEnabled;
     this.onEvent = onEvent;
@@ -426,7 +461,10 @@ export class ZCodeAppServerClient {
         mode: this.mode,
         allowTools: this.allowTools,
         denyTools: this.denyTools,
+        allowPaths: this.allowPaths,
+        denyPaths: this.denyPaths,
         denyCommandPatterns: this.denyCommandPatterns,
+        cwd: this.cwd,
         request: params,
       });
       const toolName =
@@ -534,7 +572,7 @@ export class ZCodeAppServerClient {
     });
   }
 
-  async sendTurn({ sessionId, content, modelSelection, timeoutMs = 300000 }) {
+  async sendTurn({ sessionId, content, modelSelection, timeoutMs = 300000, maxToolCalls = null, maxTokens = null }) {
     const clampedMs = Math.min(Math.max(1, Math.floor(timeoutMs)), MAX_TIMEOUT_MS);
     const deadline = Date.now() + clampedMs;
     let finishResolve;
@@ -547,6 +585,16 @@ export class ZCodeAppServerClient {
       };
     });
 
+    const abort = (code, message) => {
+      if (settled || this.turnState?.aborted) return;
+      if (this.turnState) this.turnState.aborted = true;
+      this.call("session/stop", { sessionId }, { timeoutMs: 3000 }).catch(() => {});
+      finishResolve({
+        ok: false,
+        error: { code, message },
+      });
+    };
+
     this.turnState = {
       reasoning: "",
       response: "",
@@ -557,6 +605,11 @@ export class ZCodeAppServerClient {
       toolCalls: new Map(),
       openToolQueue: [],
       toolSeq: 0,
+      toolCallCount: 0,
+      maxToolCalls: typeof maxToolCalls === "number" && Number.isFinite(maxToolCalls) ? maxToolCalls : null,
+      maxTokens: typeof maxTokens === "number" && Number.isFinite(maxTokens) ? maxTokens : null,
+      aborted: false,
+      abort,
       finish: finishResolve,
     };
 
@@ -592,6 +645,7 @@ export class ZCodeAppServerClient {
         reasoning: this.turnState.reasoning,
         response: this.turnState.response,
         usage: this.turnState.usage,
+        toolCallCount: this.turnState.toolCallCount,
         stopReason: outcome.ok ? this.turnState.stopReason : "error",
         turnDurationMs: this.turnState.turnDurationMs,
         modelSelection: this.turnState.resolvedModel,

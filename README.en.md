@@ -11,7 +11,7 @@
 
 # Zcode-Ligong (`zcode-ligong`)
 
-**Turn your local ZCode desktop app into a headless, auditable, `pi`-style coding worker that other agents can actually trust.**
+**A headless CLI wrapper for your local ZCode installation with isolated sessions, permission controls, and auditable traces.**
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-f97316?style=for-the-badge)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A518-339933?style=for-the-badge&logo=node.js&logoColor=white)](package.json)
@@ -25,18 +25,16 @@
 
 ---
 
-## Why does this exist?
+## What Problem It Solves
 
-You already have ZCode installed, signed in, and configured on your machine.  
-The moment you ask **another agent, script, or CI job** to delegate work to it, you hit four walls:
+If ZCode is already installed and signed in on your machine, delegating tasks to it from another agent, script, or CI job runs into a few practical obstacles:
 
-1. **You don't want fragile GUI clicking.** You want `pi -p` / `claude -p` / `codex exec` ergonomics: one command, structured JSON or streaming JSONL.
-2. **Raw `zcode.cjs -p` breaks out of the box.** Missing provider config env vars crash startup, it defaults to the wrong provider, and there's no `--model` switch.
-3. **Unattended runs need guardrails.** You don't want an untrusted repo's `zcode.json` spawning random MCP servers, or five subagents hammering your quota at once.
-4. **Black-box subagents are terrifying.** You want to inspect **what it thought**, **which tools it called**, and **never lock up your main 2 GB ZCode database**.
+1. **Desktop UI automation is brittle.** Automation works much better with a single command that returns JSON or streaming JSONL (similar to `pi -p`, `claude -p`, or `codex exec`).
+2. **Invoking the bundled `zcode.cjs -p` directly often fails.** Missing environment variables prevent it from finding provider configuration, it may pick the wrong default provider, and there is no flag to override the model.
+3. **Unattended runs need clear boundaries.** Repositories containing `zcode.json` or `.zcode/config.json` can configure unexpected MCP servers, and concurrent runs can contend on the session database or hit rate limits.
+4. **Runs are hard to inspect afterward.** You need to check reasoning output, tool calls, and arguments without locking the main ZCode desktop database.
 
-**`zcode-ligong` ("ZCode Worker") solves all four.**  
-Zero patches, zero API proxying, zero runtime dependencies. It drives your installed ZCode engine via `app-server --stdio`, isolates session storage by default, enforces fail-closed permissions, and records redacted traces of every turn.
+`zcode-ligong` keeps things simple: it does not modify ZCode files, does not run a proxy, and has no runtime npm dependencies. It reuses your local login and model configuration, isolates session storage under `~/.zcode-ligong/db/` by default, enforces permission rules and circuit breakers, and saves redacted traces locally.
 
 ---
 
@@ -103,6 +101,15 @@ zcode-ligong -p "Fix the null check in parser.ts and run tests" \
 
 # Point at any custom .cjs bundle without replacing ZCode's main file
 zcode-ligong -p "Hello" --engine "/path/to/custom-zcode.cjs"
+
+# Parallel slot + circuit breakers (exit code 3) + path guardrails + JSON validation/repair
+zcode-ligong -p "Summarize src/ as JSON" \
+  --slot worker-1 \
+  --max-tool-calls 20 \
+  --max-tokens 60000 \
+  --allow-paths "src/**" \
+  --deny-paths ".env,**/*.key" \
+  --expect-json
 ```
 
 ---
@@ -113,6 +120,8 @@ Every run writes a secret-redacted JSONL trace to `~/.zcode-ligong/traces/<sessi
 
 ```bash
 zcode-ligong trace list
+zcode-ligong trace search --denied --tool Bash --since 24h --limit 20
+zcode-ligong trace stats --since 7d --group-by model
 zcode-ligong inspect <sessionId>
 zcode-ligong trace show <sessionId> --thinking-only
 zcode-ligong trace show <sessionId> --tools-only --json
@@ -143,6 +152,12 @@ Run `zcode-ligong config init` to generate `~/.zcode-ligong/config.json`:
 See more presets in [profiles/examples.json](profiles/examples.json).
 
 ---
+
+## Agent Integrations, Prebuilt Binaries & MCP Note
+
+- **Agent Integration Pack (Recommended)**: See [integrations/README.md](integrations/README.md) for the ready-to-use [SKILL.md](integrations/zcode-ligong/SKILL.md) and workflow templates (`auto-review.md`, `parallel-explore.md`).
+- **Prebuilt `zcl-core` (Optional — not required to get started)**: Install the CLI via `git clone` + `npm link`. Tagged GitHub Releases only contain the optional Rust helper binaries (Windows / Linux / macOS with `SHA256SUMS.txt`) for users who want native process-tree cleanup on Windows or parallel trace search without installing Rust locally. Set an absolute `ZCODE_LIGONG_NATIVE_BIN` path to enable it.
+- **Note on `zcode-ligong mcp` (NOT recommended)**: A minimal stdio MCP adapter (`zcl mcp`) is included strictly as **auxiliary support for special clients** that cannot execute CLI commands directly. Prefer direct CLI + JSONL + `SKILL.md`.
 
 ## Documentation & Quality Checks
 

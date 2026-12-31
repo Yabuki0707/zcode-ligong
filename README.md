@@ -11,13 +11,13 @@
 
 # Zcode力工 (`zcode-ligong`)
 
-**把你本机装好的 ZCode，变成 Agent 随时能调、敢放手、还能抽查脑回路的无头「力工」。**
+**把本机安装的 ZCode 封装成一个可在命令行调用、权限可控、运行记录可查的无头子代理。**
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-f97316?style=for-the-badge)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A518-339933?style=for-the-badge&logo=node.js&logoColor=white)](package.json)
 [![Zero Runtime Deps](https://img.shields.io/badge/deps-0_runtime-0ea5e9?style=for-the-badge)](package.json)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-6366f1?style=for-the-badge)](#快速开始)
-[![Audit](https://img.shields.io/badge/Audit-Thinking%20%2B%20Tools-a855f7?style=for-the-badge)](#抽查力工的脑回路)
+[![Audit](https://img.shields.io/badge/Audit-Thinking%20%2B%20Tools-a855f7?style=for-the-badge)](#查看运行记录)
 
 [**简体中文**](README.md) · [**English**](README.en.md) · [**日本語**](README.ja.md) · [**Español**](README.es.md)
 
@@ -25,18 +25,16 @@
 
 ---
 
-## 先说人话：这玩意解决什么烦心事？
+## 它解决什么问题
 
-你电脑里明明已经装好了 ZCode，登录好了账号，模型也配好了。  
-但当你真想让**另一个 Agent / 脚本 / CI** 去喊它干点活时，会立刻撞上四堵墙：
+如果电脑里已经安装了 ZCode，并完成了登录和模型配置，想让另一个 Agent、脚本或 CI 直接调用它干活，通常会遇到几个实际困难：
 
-1. **不想靠点 UI 抓瞎** — 你想跟 `pi -p`、`claude -p`、`codex exec` 一样一行命令拿 JSON / JSONL，不是看鼠标满屏幕乱点。
-2. **原生 `zcode.cjs -p` 一跑就翻车** — 缺环境变量找不到配置、死活默认选 `bigmodel-api` 没额度、连 `--model` 都不让你切。
-3. **不敢给它撒开干** — 怕它误改代码、怕不可信仓库里的 `zcode.json` 偷偷拉起 MCP、怕多个子代理并发打爆限流。
-4. **干完活像黑盒** — 它到底**怎么想的**（思维链）？**调了什么工具**、传了啥参数？会不会把主 ZCode 2GB 的会话库给锁死？
+1. **不想依赖桌面界面操作**：自动化场景更适合像 `pi -p`、`claude -p`、`codex exec` 一样，用一条命令拿到结构化 JSON 或流式 JSONL 输出，而不是模拟鼠标点击。
+2. **直接跑内置 `zcode.cjs -p` 容易出错**：缺少相关环境变量时无法定位配置文件，默认供应商可能不是你正在使用的那个，也缺少直接指定 `--model` 的入口。
+3. **缺少基本的安全边界**：如果目标仓库里自带 `zcode.json` 或 `.zcode/config.json`，可能会自动加载外部 MCP 服务；多个任务同时跑时也容易争抢会话库或触发限流。
+4. **事后很难确认它做了什么**：需要能查看模型的思考过程、工具调用和参数，同时不希望影响正在使用的桌面端 ZCode 会话数据库。
 
-**`zcode-ligong` 就是专门干这活的：**  
-零修改、零代理、零第三方运行时依赖。复用你本机 ZCode 的登录态和模型，**把会话库默认隔离开**，给你一个能管权限、能看脑回路、能随时叫来当子代理的命令行力工。
+`zcode-ligong` 的做法很直接：不修改 ZCode 安装文件，不搭建中间代理，不引入第三方运行时依赖。它直接复用本机 ZCode 的登录状态和模型配置，把会话数据库默认隔离到 `~/.zcode-ligong/db/`，并提供权限策略、运行熔断和脱敏日志记录。
 
 ---
 
@@ -57,7 +55,7 @@
 
 ---
 
-## 它怎么干活？（架构一览）
+## 它怎么工作（架构一览）
 
 ```mermaid
 flowchart LR
@@ -70,8 +68,8 @@ flowchart LR
   Audit --> Agent
 ```
 
-> **绝对不碰你正在用的主 ZCode：**  
-> 默认不会写入 `~/.zcode/cli/db/db.sqlite`，不会写入桌面端的 `tasks-index.sqlite`，也不会复制或打印你的 API Key。
+> **不影响日常使用的桌面端 ZCode：**  
+> 默认不会写入 `~/.zcode/cli/db/db.sqlite`，不会写入桌面端的 `tasks-index.sqlite`，也不会复制或输出你的 API Key。
 
 ---
 
@@ -101,7 +99,7 @@ zcode-ligong 0.1.0 (node v20.x, win32)
 [INFO] profiles: reviewer, explorer, worker
 ```
 
-### 派活给力工
+### 运行任务
 
 ```bash
 # 默认只读 plan 模式，安全无痛
@@ -124,16 +122,27 @@ zcode-ligong -p "打个招呼" --engine "/path/to/custom-zcode.cjs"
 
 # 续接上一轮对话
 zcode-ligong -p "把你刚才说的第二点落地成补丁" --resume sess_xxxxxxxx
+
+# 安全并行槽位（独立锁与隔离 DB）+ 硬护栏与熔断（超限退出码 3）+ 路径级权限 + JSON 自动校验修复
+zcode-ligong -p "分析 src/ 并返回 JSON 摘要" \
+  --slot worker-1 \
+  --max-tool-calls 20 \
+  --max-tokens 60000 \
+  --allow-paths "src/**" \
+  --deny-paths ".env,**/*.key" \
+  --expect-json
 ```
 
 ---
 
-## 抽查力工的脑回路
+## 查看运行记录
 
-每次运行都会自动把**脱敏后的思维链、工具入参/出参、权限裁决与 Token 用量**落盘到 `~/.zcode-ligong/traces/<sessionId>.jsonl`。
+每次运行都会自动把**脱敏后的思考过程、工具输入输出、权限裁决与 Token 用量**保存到 `~/.zcode-ligong/traces/<sessionId>.jsonl`。
 
 ```bash
 zcode-ligong trace list
+zcode-ligong trace search --denied --tool Bash --since 24h --limit 20
+zcode-ligong trace stats --since 7d --group-by model
 zcode-ligong inspect <sessionId>
 zcode-ligong trace show <sessionId> --thinking-only
 zcode-ligong trace show <sessionId> --tools-only --json
@@ -184,8 +193,9 @@ zcode-ligong trace show <sessionId> --tools-only --json
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 回合成功完成 |
-| `1` | 运行时错误、模型报错、超时或参数错误 |
+| `1` | 运行时错误、模型报错、超时、`INVALID_JSON_OUTPUT` 或参数错误 |
 | `2` | 前置安全拦截（缺引擎/配置、或项目配置 fail-closed 拒跑） |
+| `3` | 硬护栏熔断（超过 `--max-tool-calls` 或 `--max-tokens`） |
 
 </details>
 
@@ -202,6 +212,12 @@ npm run check    # 一键全跑
 </details>
 
 ---
+
+## Agent 集成包、预编译核心与 MCP 说明
+
+- **Agent 集成包（推荐）**：见 [integrations/README.md](integrations/README.md)，包含即插即用的 [SKILL.md](integrations/zcode-ligong/SKILL.md) 与多代理工作流模板（`auto-review.md`、`parallel-explore.md`）。
+- **预编译 `zcl-core` 二进制（可选，不下载也能正常使用）**：主程序推荐直接通过 `git clone` + `npm link` 安装。GitHub Releases 仅包含可选的 Rust 辅助二进制（Windows / Linux / macOS 及 `SHA256SUMS.txt`），适合不想本地安装 Rust 工具链、且需要 Windows 进程树清理或大量历史 trace 并行检索的场景；下载后设置绝对路径 `ZCODE_LIGONG_NATIVE_BIN` 即可启用。
+- **关于 `zcode-ligong mcp`（非推荐做法）**：项目提供了极简 stdio MCP 适配（`zcl mcp`），但**不推荐作为默认接入方式**——它只是为无法直接调用 CLI 的特殊客户端准备的辅助支持。常规 Agent 接入请直接使用 CLI + JSONL + `SKILL.md`。
 
 ## 延伸文档
 

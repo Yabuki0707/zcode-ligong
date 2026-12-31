@@ -17,6 +17,80 @@ import { assertProjectConfigPolicy, normalizeMode } from "./policy.mjs";
 import { ZCodeAppServerClient } from "./protocol.mjs";
 import { assertSafeSessionId, redactSecrets, ToolCallTracker, TraceRecorder } from "./trace.mjs";
 
+const CIRCUIT_BREAKER_CODES = new Set(["MAX_TOOL_CALLS_EXCEEDED", "MAX_TOKENS_EXCEEDED"]);
+const JSON_REPAIR_PROMPT = "Return ONLY valid JSON with no markdown prose or extra text. Fix the previous response.";
+
+function extractUsageTokens(usage) {
+  if (!usage || typeof usage !== "object") return 0;
+  const input = Number(usage.inputTokens ?? usage.input_tokens ?? usage.promptTokens ?? usage.prompt_tokens ?? 0);
+  const output = Number(usage.outputTokens ?? usage.output_tokens ?? usage.completionTokens ?? usage.completion_tokens ?? 0);
+  const safeIn = Number.isFinite(input) && input > 0 ? input : 0;
+  const safeOut = Number.isFinite(output) && output > 0 ? output : 0;
+  if (safeIn + safeOut > 0) return safeIn + safeOut;
+  const total = Number(usage.totalTokens ?? usage.total_tokens ?? 0);
+  return Number.isFinite(total) && total > 0 ? total : 0;
+}
+
+function mergeUsage(first, second) {
+  if (!first) return second || null;
+  if (!second) return first || null;
+  const addNum = (a, b) => {
+    const na = Number(a);
+    const nb = Number(b);
+    const hasA = Number.isFinite(na);
+    const hasB = Number.isFinite(nb);
+    if (!hasA && !hasB) return undefined;
+    return (hasA ? na : 0) + (hasB ? nb : 0);
+  };
+  const out = { ...first, ...second };
+  for (const key of [
+    "inputTokens",
+    "outputTokens",
+    "totalTokens",
+    "cacheReadTokens",
+    "cacheWriteTokens",
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "promptTokens",
+    "completionTokens",
+    "prompt_tokens",
+    "completion_tokens",
+  ]) {
+    if (first[key] !== undefined || second[key] !== undefined) {
+      const summed = addNum(first[key], second[key]);
+      if (summed !== undefined) out[key] = summed;
+    }
+  }
+  return out;
+}
+
+export function validateJsonOutput(text) {
+  const raw = typeof text === "string" ? text.trim() : "";
+  if (!raw) {
+    return { valid: false, error: "Empty response (expected JSON)." };
+  }
+  let candidate = raw;
+  const fencedMulti = raw.match(/^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i);
+  if (fencedMulti) {
+    candidate = fencedMulti[1].trim();
+  } else {
+    const fencedSingle = raw.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+    if (fencedSingle) {
+      candidate = fencedSingle[1].trim();
+    }
+  }
+  if (!candidate) {
+    return { valid: false, error: "Empty JSON code fence." };
+  }
+  try {
+    const value = JSON.parse(candidate);
+    return { valid: true, value, raw: candidate };
+  } catch (err) {
+    return { valid: false, error: err.message };
+  }
+}
+
 function isExistingFile(filePath) {
   if (!filePath) return false;
   try {
@@ -206,6 +280,8 @@ export async function runPrompt({
       mode: ctx.mode,
       allowTools: ctx.cfg.allowTools,
       denyTools: ctx.cfg.denyTools,
+      allowPaths: ctx.cfg.allowPaths,
+      denyPaths: ctx.cfg.denyPaths,
       denyCommandPatterns: ctx.cfg.denyCommandPatterns,
       nativeSearchEnhancementsEnabled: ctx.cfg.nativeSearchEnhancementsEnabled,
       onEvent: handleEvent,
@@ -234,6 +310,7 @@ export async function runPrompt({
     const sessionEvent = redactSecrets({
       type: "session",
       sessionId,
+      slot: ctx.cfg.slot || null,
       mode: ctx.mode,
       model: formatModelString(ctx.modelSelection),
       profile: ctx.cfg.profileName,
@@ -248,25 +325,33 @@ export async function runPrompt({
 
     await client.subscribe(sessionId);
 
-    const turn = await client.sendTurn({
+    const deadline = startedAt + ctx.cfg.timeoutSec * 1000;
+    const expectJson = Boolean(ctx.cfg.expectJson);
+    let jsonValidated = false;
+    let jsonRepaired = false;
+
+    let turn = await client.sendTurn({
       sessionId,
       content: buildPromptWithHint(prompt, ctx.cfg.systemHint),
       modelSelection: ctx.modelSelection,
-      timeoutMs: ctx.cfg.timeoutSec * 1000,
+      timeoutMs: Math.max(1, deadline - Date.now()),
+      maxToolCalls: ctx.cfg.maxToolCalls,
+      maxTokens: ctx.cfg.maxTokens,
     });
 
-    const durationMs = Date.now() - startedAt;
-
-    if (!turn.ok) {
+    const emitTurnFailure = (failedTurn, extra = {}) => {
+      const durationMs = Date.now() - startedAt;
       const error = redactSecrets({
-        code: turn.error?.code || "TURN_FAILED",
-        message: turn.error?.message || "Turn failed",
-        hint: formatErrorHint(turn.error),
+        code: failedTurn.error?.code || "TURN_FAILED",
+        message: failedTurn.error?.message || "Turn failed",
+        hint: formatErrorHint(failedTurn.error),
       });
+      const exitCode = CIRCUIT_BREAKER_CODES.has(error.code) ? 3 : 1;
       const errorEv = {
         type: "error",
         ...error,
         sessionId,
+        slot: ctx.cfg.slot || null,
         durationMs,
         traceFile: recorder.filePath,
       };
@@ -275,25 +360,101 @@ export async function runPrompt({
       const result = redactSecrets({
         ok: false,
         sessionId,
+        slot: ctx.cfg.slot || null,
         mode: ctx.mode,
-        model: formatModelString(turn.modelSelection || ctx.modelSelection),
+        model: formatModelString(failedTurn.modelSelection || ctx.modelSelection),
         isolatedDb: !ctx.cfg.shareDb,
-        response: turn.response || "",
-        reasoning: turn.reasoning || "",
+        response: failedTurn.response || "",
+        reasoning: failedTurn.reasoning || "",
         toolCalls: toolTracker.list,
         permissionDecisions,
-        usage: turn.usage || null,
+        usage: failedTurn.usage || null,
         durationMs,
         traceFile: recorder.filePath,
+        ...extra,
         error,
       });
       writer.writeFinal(result);
-      return { exitCode: 1, result };
+      return { exitCode, result };
+    };
+
+    if (!turn.ok) {
+      return emitTurnFailure(turn);
     }
+
+    if (expectJson) {
+      jsonValidated = true;
+      let check = validateJsonOutput(turn.response);
+      if (!check.valid) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) {
+          return emitTurnFailure(
+            {
+              ...turn,
+              ok: false,
+              error: {
+                code: "TURN_TIMEOUT",
+                message: `Turn timed out before JSON repair after ${Math.round(ctx.cfg.timeoutSec)}s`,
+              },
+            },
+            { jsonValidated: true, jsonRepaired: false }
+          );
+        }
+        const usedTools = turn.toolCallCount ?? toolTracker.list.length;
+        const usedTokens = extractUsageTokens(turn.usage);
+        const remToolCalls = ctx.cfg.maxToolCalls !== null ? Math.max(0, ctx.cfg.maxToolCalls - usedTools) : null;
+        const remTokens = ctx.cfg.maxTokens !== null ? Math.max(0, ctx.cfg.maxTokens - usedTokens) : null;
+
+        recorder.record(
+          redactSecrets({
+            type: "json_repair",
+            sessionId,
+            reason: check.error,
+          })
+        );
+
+        const repairTurn = await client.sendTurn({
+          sessionId,
+          content: JSON_REPAIR_PROMPT,
+          modelSelection: turn.modelSelection || ctx.modelSelection,
+          timeoutMs: remainingMs,
+          maxToolCalls: remToolCalls,
+          maxTokens: remTokens,
+        });
+        jsonRepaired = true;
+        const combinedUsage = mergeUsage(turn.usage, repairTurn.usage);
+        const combinedReasoning = [turn.reasoning, repairTurn.reasoning].filter(Boolean).join("\n");
+        turn = {
+          ...repairTurn,
+          usage: combinedUsage,
+          reasoning: combinedReasoning,
+        };
+        if (!turn.ok) {
+          return emitTurnFailure(turn, { jsonValidated: true, jsonRepaired: true });
+        }
+        check = validateJsonOutput(turn.response);
+        if (!check.valid) {
+          return emitTurnFailure(
+            {
+              ...turn,
+              ok: false,
+              error: {
+                code: "INVALID_JSON_OUTPUT",
+                message: `Invalid JSON output after repair attempt: ${check.error}`,
+              },
+            },
+            { jsonValidated: true, jsonRepaired: true }
+          );
+        }
+      }
+    }
+
+    const durationMs = Date.now() - startedAt;
 
     const endEv = redactSecrets({
       type: "turn_end",
       sessionId,
+      slot: ctx.cfg.slot || null,
       mode: ctx.mode,
       model: formatModelString(turn.modelSelection || ctx.modelSelection),
       isolatedDb: !ctx.cfg.shareDb,
@@ -305,6 +466,7 @@ export async function runPrompt({
       usage: turn.usage || null,
       durationMs,
       traceFile: recorder.filePath,
+      ...(expectJson ? { jsonValidated, jsonRepaired } : {}),
     });
     recorder.record(endEv);
     writer.onEvent(endEv);
@@ -323,6 +485,7 @@ export async function runPrompt({
       type: "error",
       ...error,
       sessionId,
+      slot: ctx.cfg.slot || null,
       durationMs,
       traceFile: recorder?.filePath || null,
     };
@@ -331,6 +494,7 @@ export async function runPrompt({
     const result = {
       ok: false,
       sessionId,
+      slot: ctx.cfg.slot || null,
       isolatedDb: !ctx.cfg.shareDb,
       durationMs,
       traceFile: recorder?.filePath || null,

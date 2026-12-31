@@ -11,7 +11,7 @@
 
 # Zcode力工 (`zcode-ligong`)
 
-**手元の ZCode デスクトップ版を、他のエージェントから安全に呼び出せて「思考過程」まで監査できるヘッドレス作業員に変える CLI。**
+**ローカルの ZCode を、セッション分離・権限制御・履歴監査に対応したヘッドレス CLI として呼び出すためのラッパーです。**
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-f97316?style=for-the-badge)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A518-339933?style=for-the-badge&logo=node.js&logoColor=white)](package.json)
@@ -25,18 +25,16 @@
 
 ---
 
-## ぶっちゃけ、何が嬉しいの？
+## 解決する課題
 
-あなたの PC にはすでに ZCode が入っていて、ログインもモデル設定も終わっているはずです。  
-ところが、**別のエージェントやスクリプト・CI** から ZCode に仕事を頼もうとした瞬間、4 つの壁にぶつかります。
+すでに ZCode がインストール済みでログインも完了している環境から、別のエージェントやスクリプト・CI にタスクを任せようとすると、いくつかの実用上の障壁に当たります。
 
-1. **UI 自動クリックなんて脆すぎる。** `pi -p` や `claude -p`、`codex exec` のように 1 コマンドで JSON / JSONL が欲しい。
-2. **素の `zcode.cjs -p` はそのままではこける。** 環境変数不足で起動失敗し、意図しないプロバイダが選ばれ、`--model` も指定できない。
-3. **無人実行はガードレールが必須。** 怪しいリポジトリの `zcode.json` が勝手に MCP サーバーを起動したり、並列サブエージェントがレート制限を踏むのは避けたい。
-4. **ブラックボックスは怖い。** **何と考えたか（思考過程）**、**どのツールを呼んだか** を後から検証したいし、メイン ZCode の 2GB データベースもロックしたくない。
+1. **デスクトップ UI の自動操作は不安定です。** 自動化では、`pi -p` / `claude -p` / `codex exec` のように 1 コマンドで JSON や JSONL を取得できる方が扱いやすいです。
+2. **同梱の `zcode.cjs -p` を直接実行すると失敗しやすいです。** 環境変数不足で設定が見つからず、既定プロバイダが意図しないものになったり、`--model` を指定できなかったりします。
+3. **無人実行には安全境界が必要です。** リポジトリ内の `zcode.json` が意図しない MCP サーバーを起動する恐れがあり、並列実行では DB ロックやレート制限も起きやすくなります。
+4. **実行内容の確認がしにくいです。** メインの ZCode デスクトップ版 DB をロックせず、思考内容やツール呼び出し・引数を後から確認したい場面が多くあります。
 
-**`zcode-ligong` はその 4 つをまとめて解決します。**  
-ZCode 本体は一切書き換えず、API プロキシもせず、ランタイム依存ゼロ。`app-server --stdio` を直接駆動し、セッション DB をデフォルト分離し、fail-closed な権限制御と伏字付きトレース記録を提供します。
+`zcode-ligong` は ZCode 本体を変更せず、プロキシも使わず、ランタイム依存もゼロのまま、ローカルのログイン情報と設定を再利用します。セッション DB は既定で `~/.zcode-ligong/db/` に分離し、権限制御・上限停止・マスク済みログ保存を提供します。
 
 ---
 
@@ -86,6 +84,15 @@ zcode-ligong -p "parser.ts の null チェックを直してテストを実行�
 
 # メインの zcode.cjs を触らず任意の .cjs エンジンを指定
 zcode-ligong -p "こんにちは" --engine "/path/to/custom-zcode.cjs"
+
+# 並列スロット + サーキットブレーカー (終了コード 3) + パス制限 + JSON 自動検証・修復
+zcode-ligong -p "src/ を JSON で要約して" \
+  --slot worker-1 \
+  --max-tool-calls 20 \
+  --max-tokens 60000 \
+  --allow-paths "src/**" \
+  --deny-paths ".env,**/*.key" \
+  --expect-json
 ```
 
 ---
@@ -96,6 +103,8 @@ zcode-ligong -p "こんにちは" --engine "/path/to/custom-zcode.cjs"
 
 ```bash
 zcode-ligong trace list
+zcode-ligong trace search --denied --tool Bash --since 24h --limit 20
+zcode-ligong trace stats --since 7d --group-by model
 zcode-ligong inspect <sessionId>
 zcode-ligong trace show <sessionId> --thinking-only
 zcode-ligong trace show <sessionId> --tools-only --json
@@ -128,6 +137,12 @@ flowchart LR
   Engine --> IsoDB["分離セッション DB\n~/.zcode-ligong/db/db.sqlite"]
   Main["メイン ZCode デスクトップ\n(~/.zcode/v2 & cli/db)"] -.->|"認証/設定を参照のみ"| Engine
 ```
+
+## Agent 連携パック・ビルド済みバイナリ・MCP について
+
+- **Agent 連携パック（推奨）**: [integrations/README.md](integrations/README.md) に [SKILL.md](integrations/zcode-ligong/SKILL.md) とワークフローテンプレートを収録しています。
+- **ビルド済み `zcl-core`（任意・ダウンロード不要でも動作）**: 本体の導入は `git clone` + `npm link` を推奨します。GitHub Releases には任意の Rust 補助バイナリ（Windows / Linux / macOS および `SHA256SUMS.txt`）のみが含まれており、Rust を入れずに Windows のプロセスツリー終了や大量トレースの並列検索を使いたい場合のみダウンロードし、`ZCODE_LIGONG_NATIVE_BIN` に絶対パスを指定してください。
+- **`zcode-ligong mcp` について（非推奨）**: 最小構成の stdio MCP アダプタ（`zcl mcp`）は、CLI を直接実行できない特殊なクライアント向けの**補助サポートのみ**です。通常は CLI + JSONL + `SKILL.md` の直接呼び出しを推奨します。
 
 ## ドキュメント & 品質チェック
 

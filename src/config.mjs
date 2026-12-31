@@ -11,11 +11,17 @@ export const DEFAULT_CONFIG = {
   mode: "plan",
   output: "text",
   timeoutSec: 300,
+  slot: null,
+  maxToolCalls: null,
+  maxTokens: null,
+  expectJson: false,
   shareDb: false,
   lock: true,
   trustProjectConfig: false,
   allowTools: [],
   denyTools: [],
+  allowPaths: [],
+  denyPaths: [],
   denyCommandPatterns: [],
   nativeSearchEnhancementsEnabled: false,
   profiles: {
@@ -43,8 +49,22 @@ export const DEFAULT_CONFIG = {
   },
 };
 
-const BOOLEAN_FIELDS = ["shareDb", "lock", "trustProjectConfig", "nativeSearchEnhancementsEnabled"];
-const ARRAY_FIELDS = ["allowTools", "denyTools", "denyCommandPatterns"];
+const BOOLEAN_FIELDS = ["shareDb", "lock", "trustProjectConfig", "nativeSearchEnhancementsEnabled", "expectJson"];
+const ARRAY_FIELDS = ["allowTools", "denyTools", "allowPaths", "denyPaths", "denyCommandPatterns"];
+const POSITIVE_INT_FIELDS = ["maxToolCalls", "maxTokens"];
+const SAFE_SLOT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function assertSafeSlotName(slot) {
+  const value = typeof slot === "string" ? slot : String(slot ?? "");
+  if (!value || value.includes("..") || value.includes("/") || value.includes("\\") || !SAFE_SLOT_RE.test(value)) {
+    const err = new Error(
+      `Invalid slot name "${value}". Use 1-64 characters matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without "..".`
+    );
+    err.code = "INVALID_SLOT";
+    throw err;
+  }
+  return value;
+}
 
 function validateConfigObject(obj, sourceLabel) {
   for (const field of BOOLEAN_FIELDS) {
@@ -59,6 +79,19 @@ function validateConfigObject(obj, sourceLabel) {
       }
     }
   }
+  for (const field of POSITIVE_INT_FIELDS) {
+    if (obj[field] !== undefined && obj[field] !== null) {
+      if (typeof obj[field] !== "number" || !Number.isInteger(obj[field]) || obj[field] <= 0) {
+        throw new Error(`Invalid positive integer field "${field}" in ${sourceLabel}.`);
+      }
+    }
+  }
+  if (obj.slot !== undefined && obj.slot !== null) {
+    if (typeof obj.slot !== "string") {
+      throw new Error(`Invalid string field "slot" in ${sourceLabel}.`);
+    }
+    assertSafeSlotName(obj.slot);
+  }
   if (obj.timeoutSec !== undefined && (typeof obj.timeoutSec !== "number" || !Number.isFinite(obj.timeoutSec) || obj.timeoutSec <= 0)) {
     throw new Error(`Invalid positive number field "timeoutSec" in ${sourceLabel}.`);
   }
@@ -67,14 +100,15 @@ function validateConfigObject(obj, sourceLabel) {
   }
 }
 
-export function getLigongPaths(env = process.env) {
+export function getLigongPaths(env = process.env, slot = null) {
   const root = getDefaultLigongDir(env);
+  const safeSlot = slot !== null && slot !== undefined ? assertSafeSlotName(slot) : null;
   return {
     root,
     configFile: path.join(root, "config.json"),
-    dbFile: path.join(root, "db", "db.sqlite"),
+    dbFile: safeSlot ? path.join(root, "db", `${safeSlot}.sqlite`) : path.join(root, "db", "db.sqlite"),
     tracesDir: path.join(root, "traces"),
-    lockFile: path.join(root, "run.lock"),
+    lockFile: safeSlot ? path.join(root, "locks", `${safeSlot}.lock`) : path.join(root, "run.lock"),
   };
 }
 
@@ -169,12 +203,53 @@ export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
     return Number.isFinite(n) && n > 0 ? n : undefined;
   };
 
+  const parsePosIntEnv = (val) => {
+    if (val === undefined || val === "") return undefined;
+    const n = Number(val);
+    return Number.isInteger(n) && n > 0 ? n : undefined;
+  };
+
+  const rawSlot = pick(cli.slot, env.ZCODE_LIGONG_SLOT, profile?.slot, userConfig.slot, DEFAULT_CONFIG.slot);
+  const slot = rawSlot !== null && rawSlot !== undefined ? assertSafeSlotName(rawSlot) : null;
+  const effectivePaths = getLigongPaths(env, slot);
+
+  const maxToolCalls = pick(
+    cli.maxToolCalls,
+    parsePosIntEnv(env.ZCODE_LIGONG_MAX_TOOL_CALLS),
+    profile?.maxToolCalls,
+    userConfig.maxToolCalls,
+    DEFAULT_CONFIG.maxToolCalls
+  );
+  if (maxToolCalls !== null && maxToolCalls !== undefined && (!Number.isInteger(maxToolCalls) || maxToolCalls <= 0)) {
+    throw new Error(`Invalid positive integer field "maxToolCalls": ${String(maxToolCalls)}`);
+  }
+
+  const maxTokens = pick(
+    cli.maxTokens,
+    parsePosIntEnv(env.ZCODE_LIGONG_MAX_TOKENS),
+    profile?.maxTokens,
+    userConfig.maxTokens,
+    DEFAULT_CONFIG.maxTokens
+  );
+  if (maxTokens !== null && maxTokens !== undefined && (!Number.isInteger(maxTokens) || maxTokens <= 0)) {
+    throw new Error(`Invalid positive integer field "maxTokens": ${String(maxTokens)}`);
+  }
+
   const allowTools =
     cli.allowTools !== undefined
       ? mergeLists(cli.allowTools)
       : Array.isArray(profile?.allowTools)
         ? mergeLists(profile.allowTools)
         : mergeLists(userConfig.allowTools);
+
+  const allowPaths =
+    cli.allowPaths !== undefined
+      ? mergeLists(cli.allowPaths)
+      : Array.isArray(profile?.allowPaths)
+        ? mergeLists(profile.allowPaths)
+        : mergeLists(userConfig.allowPaths);
+
+  const denyPaths = mergeLists(userConfig.denyPaths, profile?.denyPaths, cli.denyPaths);
 
   const denyCommandPatterns = mergeLists(
     userConfig.denyCommandPatterns,
@@ -184,11 +259,21 @@ export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
   validateCommandPatterns(denyCommandPatterns);
 
   return {
-    ligongPaths: paths,
+    ligongPaths: effectivePaths,
     configFile,
     profileName,
     profile,
     profiles,
+    slot,
+    maxToolCalls: maxToolCalls ?? null,
+    maxTokens: maxTokens ?? null,
+    expectJson: pick(
+      cli.expectJson,
+      parseBoolEnv(env.ZCODE_LIGONG_EXPECT_JSON),
+      profile?.expectJson,
+      userConfig.expectJson,
+      DEFAULT_CONFIG.expectJson
+    ),
     engine: pick(cli.engine, env.ZCODE_LIGONG_ENGINE, profile?.engine, userConfig.engine, null),
     builtinConfig: pick(
       cli.builtinConfig,
@@ -237,6 +322,8 @@ export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
     ),
     allowTools,
     denyTools: mergeLists(userConfig.denyTools, profile?.denyTools, cli.denyTools),
+    allowPaths,
+    denyPaths,
     denyCommandPatterns,
     nativeSearchEnhancementsEnabled: pick(
       cli.nativeSearch,
