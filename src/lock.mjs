@@ -55,7 +55,8 @@ function tryReclaimStaleLock(lockFile, staleMs) {
       try {
         fs.linkSync(quarantine, lockFile);
       } catch {
-        fs.renameSync(quarantine, lockFile);
+        fs.unlinkSync(quarantine);
+        return;
       }
     }
   } catch {

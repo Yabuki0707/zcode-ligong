@@ -718,7 +718,13 @@ pub fn compute_trace_stats(
         let output = extract_token_count(item.usage.as_ref(), &["outputTokens", "output_tokens"]);
         let cache_read = extract_token_count(
             item.usage.as_ref(),
-            &["cacheReadTokens", "cache_read_tokens", "cachedInputTokens"],
+            &[
+                "cacheReadTokens",
+                "cache_read_tokens",
+                "cachedInputTokens",
+                "cached_input_tokens",
+                "cache_read_input_tokens",
+            ],
         );
         total_input_tokens += input;
         total_output_tokens += output;

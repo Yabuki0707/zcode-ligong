@@ -19,11 +19,39 @@ function isAbsolutePathLike(p) {
   return path.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("/");
 }
 
+function resolveDeepestRealpath(targetPath) {
+  const abs = path.resolve(targetPath);
+  const missingSegments = [];
+  let cursor = abs;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return missingSegments.length === 0 ? real : path.join(real, ...missingSegments.reverse());
+    } catch (err) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        return abs;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return abs;
+      missingSegments.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function sameResolvedPath(a, b) {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function isOutsideBase(targetPath, baseCwd) {
+  const rel = path.relative(baseCwd, targetPath);
+  return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+}
+
 function hasParentEscape(rawPath, resolvedPath, baseCwd) {
   const parts = String(rawPath || "").replace(/\\/g, "/").split("/");
   if (!parts.includes("..")) return false;
-  const rel = path.relative(baseCwd, resolvedPath);
-  return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  return isOutsideBase(resolvedPath, baseCwd);
 }
 
 function extractPatternDir(pattern) {
@@ -87,7 +115,7 @@ function matchesPathPattern(rawTarget, resolvedTarget, pattern, baseCwd) {
     return true;
   }
 
-  if (cleanPat.startsWith("**/")) {
+  if (cleanPat.startsWith("**/") && normRelTarget !== null) {
     const absTailMatch = compileGlob(cleanPat).test(normAbsTarget);
     if (absTailMatch) return true;
   }
@@ -202,7 +230,8 @@ export function validateCommandPatterns(patterns = []) {
     if (typeof pat !== "string" || !pat.trim()) {
       throw new Error(`Invalid denyCommandPatterns entry: ${String(pat)}`);
     }
-    new RegExp(pat, "i");
+    const compiled = new RegExp(pat, "i");
+    if (!compiled) throw new Error(`Invalid denyCommandPatterns entry: ${pat}`);
   }
 }
 
@@ -272,13 +301,17 @@ export function evaluatePermissionRequest({
 
   if ((denyPaths.length > 0 || allowPaths.length > 0) && FILE_TOOL_RE.test(toolName)) {
     const baseCwd = path.resolve(cwd || process.cwd());
+    const realBase = resolveDeepestRealpath(baseCwd);
     const extracted = extractRequestPaths(toolName, request.input || {});
     const targets = extracted.length > 0 ? extracted : /^(?:Glob|Grep)$/i.test(toolName) ? [baseCwd] : [];
 
     for (const rawPath of targets) {
       const resolved = isAbsolutePathLike(rawPath) ? path.resolve(rawPath) : path.resolve(baseCwd, rawPath);
+      const realResolved = resolveDeepestRealpath(resolved);
       for (const pat of denyPaths) {
-        if (matchesPathPattern(rawPath, resolved, pat, baseCwd)) {
+        const deniedLogical = matchesPathPattern(rawPath, resolved, pat, baseCwd);
+        const deniedReal = !sameResolvedPath(realResolved, resolved) && matchesPathPattern(rawPath, realResolved, pat, realBase);
+        if (deniedLogical || deniedReal) {
           return { allow: false, reason: `Path "${rawPath}" is blocked by denyPaths policy (${pat}).` };
         }
       }
@@ -290,11 +323,13 @@ export function evaluatePermissionRequest({
       }
       for (const rawPath of targets) {
         const resolved = isAbsolutePathLike(rawPath) ? path.resolve(rawPath) : path.resolve(baseCwd, rawPath);
-        if (hasParentEscape(rawPath, resolved, baseCwd)) {
+        const realResolved = resolveDeepestRealpath(resolved);
+        if (hasParentEscape(rawPath, resolved, baseCwd) || (!sameResolvedPath(realResolved, resolved) && isOutsideBase(realResolved, realBase))) {
           return { allow: false, reason: `Path "${rawPath}" escapes workspace cwd "${baseCwd}" (fail closed).` };
         }
-        const allowed = allowPaths.some((pat) => matchesPathPattern(rawPath, resolved, pat, baseCwd));
-        if (!allowed) {
+        const allowedLogical = allowPaths.some((pat) => matchesPathPattern(rawPath, resolved, pat, baseCwd));
+        const allowedReal = allowPaths.some((pat) => matchesPathPattern(rawPath, realResolved, pat, realBase));
+        if (!allowedLogical || !allowedReal) {
           return { allow: false, reason: `Path "${rawPath}" is not in allowPaths policy.` };
         }
       }

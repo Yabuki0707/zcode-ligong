@@ -31,11 +31,11 @@ fn value_rules() -> &'static [RedactRule] {
             (r"(?i)\bBearer\s+[a-zA-Z0-9._+/=-]{8,}", "Bearer [REDACTED_TOKEN]"),
             (r"(?i)\bBasic\s+[a-zA-Z0-9+/=]{8,}", "Basic [REDACTED_TOKEN]"),
             (
-                r"(?i)((?:https?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqps?)://[^/\s:@]+:)([^/\s@]+)(@)",
+                r"(?i)((?:https?|ftp|ssh|smtp|ldaps?|wss?|postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?|amqps?)://[^/\s:@]+:)([^/\s@]+)(@)",
                 "${1}[REDACTED]${3}",
             ),
             (
-                r#"(?i)((?:api[_-]?key|x-api-key|api[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|id[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|private[_-]?key|token|secret|password|passwd|passphrase)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)([^"'\s,\\}]{6,})"#,
+                r#"(?i)((?:api[_-]?key|x-api-key|api[_-]?secret|access[_-]?key(?:[_-]?id)?|secret[_-]?key|signing[_-]?secret|webhook[_-]?secret|auth[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|id[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|private[_-]?key|token|secret|password|passwd|passphrase)(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)([^"'\s,\\}]{6,})"#,
                 "${1}[REDACTED]",
             ),
         ];
@@ -53,7 +53,7 @@ fn sensitive_key_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^(?:api[_-]?key|x-api-key|api[_-]?secret|authorization|proxy-authorization|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|id[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|private[_-]?key|token|secret|password|passwd|passphrase|credentials|cookie|set-cookie)$",
+            r"(?i)^(?:authorization|proxy-authorization|credentials|cookie|set-cookie|dsn)$|(?:^|[_-])(?:api[_-]?key|api[_-]?secret|secret[_-]?key|access[_-]?key(?:[_-]?id)?|signing[_-]?secret|webhook[_-]?secret|auth[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|token|secret|password|passwd|passphrase)$",
         )
         .expect("sensitive key regex must compile")
     })

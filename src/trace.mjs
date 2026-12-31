@@ -24,9 +24,24 @@ export function assertSafeSessionId(sessionId) {
   return value;
 }
 
-function assertWithinDir(baseDir, targetPath) {
+function assertWithinDir(baseDir, targetPath, { rejectSymlink = false } = {}) {
   const resolvedBase = fs.existsSync(baseDir) ? fs.realpathSync(baseDir) : path.resolve(baseDir);
-  const resolvedTarget = fs.existsSync(targetPath) ? fs.realpathSync(targetPath) : path.resolve(targetPath);
+  if (rejectSymlink) {
+    try {
+      const targetStat = fs.lstatSync(targetPath);
+      if (targetStat.isSymbolicLink()) {
+        const err = new Error(`Refusing symlink trace path: ${targetPath}`);
+        err.code = "PATH_TRAVERSAL";
+        throw err;
+      }
+    } catch (err) {
+      if (err?.code === "PATH_TRAVERSAL") throw err;
+    }
+  }
+  const parentDir = path.dirname(targetPath);
+  const resolvedParent = fs.existsSync(parentDir) ? fs.realpathSync(parentDir) : path.resolve(parentDir);
+  const candidate = path.join(resolvedParent, path.basename(targetPath));
+  const resolvedTarget = !rejectSymlink && fs.existsSync(targetPath) ? fs.realpathSync(targetPath) : candidate;
   const rel = path.relative(resolvedBase, resolvedTarget);
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
     const err = new Error(`Resolved trace path escapes traces directory: ${targetPath}`);
@@ -89,12 +104,25 @@ export class TraceRecorder {
     this.sessionId = assertSafeSessionId(sessionId);
     fs.mkdirSync(this.tracesDir, { recursive: true, mode: 0o700 });
     const candidate = path.join(this.tracesDir, `${this.sessionId}.jsonl`);
-    this.filePath = assertWithinDir(this.tracesDir, candidate);
+    this.filePath = assertWithinDir(this.tracesDir, candidate, { rejectSymlink: true });
     this.lastError = null;
-    this.stream = fs.createWriteStream(this.filePath, {
-      flags: "a",
+    const openFlags =
+      fs.constants.O_WRONLY |
+      fs.constants.O_CREAT |
+      fs.constants.O_APPEND |
+      (fs.constants.O_NOFOLLOW || 0);
+    const fd = fs.openSync(this.filePath, openFlags, 0o600);
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile()) {
+      fs.closeSync(fd);
+      const err = new Error(`Trace path is not a regular file: ${this.filePath}`);
+      err.code = "PATH_TRAVERSAL";
+      throw err;
+    }
+    this.stream = fs.createWriteStream(null, {
+      fd,
       encoding: "utf8",
-      mode: 0o600,
+      autoClose: true,
     });
     this.stream.on("error", (err) => {
       this.lastError = err;
@@ -178,6 +206,67 @@ export function listTraces(tracesDir, env = process.env) {
 
   items.sort((a, b) => (a.mtime < b.mtime ? 1 : -1));
   return items;
+}
+
+function readFirstSessionEvent(filePath) {
+  const CHUNK_BYTES = 16 * 1024;
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(filePath, openFlags);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return null;
+    const readLen = Math.min(stat.size, CHUNK_BYTES);
+    const buf = Buffer.allocUnsafe(readLen);
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, 0);
+    const text = buf.subarray(0, bytesRead).toString("utf8");
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed?.type === "session") return parsed;
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function normalizeCwdKey(cwd) {
+  if (typeof cwd !== "string" || !cwd.trim()) return null;
+  const resolved = path.resolve(cwd);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+export function resolveLatestSessionId(tracesDir, { slot = null, cwd = null } = {}) {
+  if (!tracesDir || !fs.existsSync(tracesDir)) return null;
+  const targetCwdKey = cwd !== null && cwd !== undefined ? normalizeCwdKey(cwd) : null;
+  const files = listJsonlFiles(tracesDir);
+  const dated = [];
+  for (const file of files) {
+    try {
+      const stat = fs.lstatSync(file);
+      if (stat.isSymbolicLink() || !stat.isFile()) continue;
+      dated.push({ file, mtimeMs: stat.mtimeMs });
+    } catch {
+      continue;
+    }
+  }
+  dated.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const entry of dated) {
+    try {
+      const sessionEv = readFirstSessionEvent(entry.file);
+      if (!sessionEv?.sessionId) continue;
+      if (slot !== null && slot !== undefined && (sessionEv.slot || null) !== slot) continue;
+      if (targetCwdKey !== null && normalizeCwdKey(sessionEv.cwd) !== targetCwdKey) continue;
+      return assertSafeSessionId(sessionEv.sessionId);
+    } catch {
+      continue;
+    }
+  }
+  return null;
 }
 
 export function resolveTraceFile(tracesDir, sessionIdOrPrefix) {

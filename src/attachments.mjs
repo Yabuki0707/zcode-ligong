@@ -39,7 +39,32 @@ export function inferMimeType(filePath, { allowUnknown = false } = {}) {
   );
 }
 
-export function prepareAttachments(filePaths, { baseDir = process.cwd(), allowUnknown = false } = {}) {
+function assertWithinBaseDir(baseDir, resolvedPath) {
+  let realBase;
+  let realTarget;
+  try {
+    realBase = fs.realpathSync(baseDir);
+    realTarget = fs.realpathSync(resolvedPath);
+  } catch (err) {
+    throw createAttachmentError(
+      "ATTACHMENT_NOT_FOUND",
+      `Attachment path could not be resolved: ${resolvedPath} (${err.code || err.message})`
+    );
+  }
+  const rel = path.relative(realBase, realTarget);
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw createAttachmentError(
+      "ATTACHMENT_OUTSIDE_WORKSPACE",
+      `Attachment path escapes workspace directory "${realBase}": ${resolvedPath}`
+    );
+  }
+  return realTarget;
+}
+
+export function prepareAttachments(
+  filePaths,
+  { baseDir = process.cwd(), allowUnknown = false, allowOutsideBase = false } = {}
+) {
   if (filePaths === undefined || filePaths === null) return [];
   if (!Array.isArray(filePaths)) {
     throw createAttachmentError("INVALID_ATTACHMENTS", "Attachments must be an array of file paths.");
@@ -60,27 +85,28 @@ export function prepareAttachments(filePaths, { baseDir = process.cwd(), allowUn
     const resolvedPath = path.resolve(baseDir, rawPath);
     let stat;
     try {
-      stat = fs.statSync(resolvedPath);
+      stat = fs.lstatSync(resolvedPath);
     } catch (err) {
       throw createAttachmentError(
         "ATTACHMENT_NOT_FOUND",
         `Attachment file not found: ${resolvedPath} (${err.code || err.message})`
       );
     }
-    if (!stat.isFile()) {
+    if (stat.isSymbolicLink() || !stat.isFile()) {
       throw createAttachmentError("INVALID_ATTACHMENT", `Attachment path is not a regular file: ${resolvedPath}`);
     }
-    const mime = inferMimeType(resolvedPath, { allowUnknown });
+    const finalPath = allowOutsideBase ? resolvedPath : assertWithinBaseDir(baseDir, resolvedPath);
+    const mime = inferMimeType(finalPath, { allowUnknown });
     const maxBytes = mime.startsWith("image/") ? MAX_IMAGE_BYTES : MAX_FILE_BYTES;
     if (stat.size > maxBytes) {
       throw createAttachmentError(
         "ATTACHMENT_TOO_LARGE",
-        `Attachment exceeds size limit (${stat.size} > max=${maxBytes}): ${resolvedPath}`
+        `Attachment exceeds size limit (${stat.size} > max=${maxBytes}): ${finalPath}`
       );
     }
     prepared.push({
-      ref: resolvedPath,
-      fileName: path.basename(resolvedPath),
+      ref: finalPath,
+      fileName: path.basename(finalPath),
       mime,
       bytes: stat.size,
       sourceKind: "local_file",

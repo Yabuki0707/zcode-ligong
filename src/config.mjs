@@ -15,6 +15,8 @@ export const DEFAULT_CONFIG = {
   maxToolCalls: null,
   maxTokens: null,
   expectJson: false,
+  jsonSchema: null,
+  retries: 0,
   worktree: false,
   baseRef: null,
   gate: null,
@@ -124,6 +126,14 @@ function validateConfigObject(obj, sourceLabel) {
       throw new Error(`Invalid positive number field "maxCostUsd" in ${sourceLabel}.`);
     }
   }
+  if (obj.retries !== undefined && obj.retries !== null) {
+    if (typeof obj.retries !== "number" || !Number.isInteger(obj.retries) || obj.retries < 0 || obj.retries > 10) {
+      throw new Error(`Invalid integer field "retries" (0-10) in ${sourceLabel}.`);
+    }
+  }
+  if (obj.jsonSchema !== undefined && obj.jsonSchema !== null && typeof obj.jsonSchema !== "string") {
+    throw new Error(`Invalid string field "jsonSchema" in ${sourceLabel}.`);
+  }
   if (obj.pricing !== undefined && obj.pricing !== null) {
     if (typeof obj.pricing !== "object" || Array.isArray(obj.pricing)) {
       throw new Error(`Invalid object field "pricing" in ${sourceLabel}.`);
@@ -182,6 +192,61 @@ export function writeDefaultConfig(configPath, { force = false } = {}) {
   return { created: true, path: configPath };
 }
 
+function pickConfigValue(cliVal, envVal, profileVal, userVal, defaultVal) {
+  if (cliVal !== undefined) return cliVal;
+  if (envVal !== undefined && envVal !== "") return envVal;
+  if (profileVal !== undefined) return profileVal;
+  if (userVal !== undefined) return userVal;
+  return defaultVal;
+}
+
+function mergeConfigLists(...lists) {
+  const out = [];
+  for (const l of lists) {
+    if (!Array.isArray(l)) continue;
+    for (const item of l) {
+      const s = String(item).trim();
+      if (s && !out.includes(s)) out.push(s);
+    }
+  }
+  return out;
+}
+
+function parseBoolEnv(val) {
+  if (val === undefined || val === "") return undefined;
+  const lower = String(val).toLowerCase();
+  if (["1", "true", "yes", "on"].includes(lower)) return true;
+  if (["0", "false", "no", "off", "disabled"].includes(lower)) return false;
+  return undefined;
+}
+
+function parseNumEnv(name, val) {
+  if (val === undefined || val === "") return undefined;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error(`Invalid environment variable ${name}="${val}" (expected a positive number).`);
+  }
+  return n;
+}
+
+function parsePosIntEnv(name, val) {
+  if (val === undefined || val === "") return undefined;
+  const n = Number(val);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`Invalid environment variable ${name}="${val}" (expected a positive integer).`);
+  }
+  return n;
+}
+
+function parseNonNegIntEnv(name, val) {
+  if (val === undefined || val === "") return undefined;
+  const n = Number(val);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new Error(`Invalid environment variable ${name}="${val}" (expected a non-negative integer).`);
+  }
+  return n;
+}
+
 export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
   const paths = getLigongPaths(env);
   const configFile = cli.config || paths.configFile;
@@ -190,7 +255,7 @@ export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
   const profileName = cli.profile || env.ZCODE_LIGONG_PROFILE || userConfig.defaultProfile || null;
   const profiles = {
     ...DEFAULT_CONFIG.profiles,
-    ...(userConfig.profiles || {}),
+    ...userConfig.profiles,
   };
 
   let profile = null;
@@ -203,45 +268,8 @@ export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
     profile = profiles[profileName];
   }
 
-  const pick = (cliVal, envVal, profileVal, userVal, defaultVal) => {
-    if (cliVal !== undefined) return cliVal;
-    if (envVal !== undefined && envVal !== "") return envVal;
-    if (profileVal !== undefined) return profileVal;
-    if (userVal !== undefined) return userVal;
-    return defaultVal;
-  };
-
-  const mergeLists = (...lists) => {
-    const out = [];
-    for (const l of lists) {
-      if (!Array.isArray(l)) continue;
-      for (const item of l) {
-        const s = String(item).trim();
-        if (s && !out.includes(s)) out.push(s);
-      }
-    }
-    return out;
-  };
-
-  const parseBoolEnv = (val) => {
-    if (val === undefined || val === "") return undefined;
-    const lower = String(val).toLowerCase();
-    if (["1", "true", "yes", "on"].includes(lower)) return true;
-    if (["0", "false", "no", "off", "disabled"].includes(lower)) return false;
-    return undefined;
-  };
-
-  const parseNumEnv = (val) => {
-    if (val === undefined || val === "") return undefined;
-    const n = Number(val);
-    return Number.isFinite(n) && n > 0 ? n : undefined;
-  };
-
-  const parsePosIntEnv = (val) => {
-    if (val === undefined || val === "") return undefined;
-    const n = Number(val);
-    return Number.isInteger(n) && n > 0 ? n : undefined;
-  };
+  const pick = pickConfigValue;
+  const mergeLists = mergeConfigLists;
 
   const rawSlot = pick(cli.slot, env.ZCODE_LIGONG_SLOT, profile?.slot, userConfig.slot, DEFAULT_CONFIG.slot);
   const slot = rawSlot !== null && rawSlot !== undefined ? assertSafeSlotName(rawSlot) : null;
@@ -249,7 +277,7 @@ export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
 
   const maxToolCalls = pick(
     cli.maxToolCalls,
-    parsePosIntEnv(env.ZCODE_LIGONG_MAX_TOOL_CALLS),
+    parsePosIntEnv("ZCODE_LIGONG_MAX_TOOL_CALLS", env.ZCODE_LIGONG_MAX_TOOL_CALLS),
     profile?.maxToolCalls,
     userConfig.maxToolCalls,
     DEFAULT_CONFIG.maxToolCalls
@@ -260,7 +288,7 @@ export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
 
   const maxTokens = pick(
     cli.maxTokens,
-    parsePosIntEnv(env.ZCODE_LIGONG_MAX_TOKENS),
+    parsePosIntEnv("ZCODE_LIGONG_MAX_TOKENS", env.ZCODE_LIGONG_MAX_TOKENS),
     profile?.maxTokens,
     userConfig.maxTokens,
     DEFAULT_CONFIG.maxTokens
@@ -308,6 +336,26 @@ export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
       userConfig.expectJson,
       DEFAULT_CONFIG.expectJson
     ),
+    jsonSchema: pick(
+      cli.jsonSchema,
+      env.ZCODE_LIGONG_JSON_SCHEMA,
+      profile?.jsonSchema,
+      userConfig.jsonSchema,
+      DEFAULT_CONFIG.jsonSchema
+    ),
+    retries: (() => {
+      const value = pick(
+        cli.retries,
+        parseNonNegIntEnv("ZCODE_LIGONG_RETRIES", env.ZCODE_LIGONG_RETRIES),
+        profile?.retries,
+        userConfig.retries,
+        DEFAULT_CONFIG.retries
+      );
+      if (!Number.isInteger(value) || value < 0 || value > 10) {
+        throw new Error(`Invalid integer field "retries" (0-10): ${String(value)}`);
+      }
+      return value;
+    })(),
     worktree: pick(
       cli.worktree,
       parseBoolEnv(env.ZCODE_LIGONG_WORKTREE),
@@ -319,7 +367,7 @@ export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
     gate: pick(cli.gate, env.ZCODE_LIGONG_GATE, profile?.gate, userConfig.gate, DEFAULT_CONFIG.gate),
     gateTimeoutSec: pick(
       cli.gateTimeout,
-      parseNumEnv(env.ZCODE_LIGONG_GATE_TIMEOUT),
+      parseNumEnv("ZCODE_LIGONG_GATE_TIMEOUT", env.ZCODE_LIGONG_GATE_TIMEOUT),
       profile?.gateTimeoutSec,
       userConfig.gateTimeoutSec,
       DEFAULT_CONFIG.gateTimeoutSec
@@ -354,12 +402,12 @@ export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
       DEFAULT_CONFIG.pricingFile
     ),
     pricing: {
-      ...(userConfig.pricing || {}),
-      ...(profile?.pricing || {}),
+      ...userConfig.pricing,
+      ...profile?.pricing,
     },
     maxCostUsd: pick(
       cli.maxCostUsd,
-      parseNumEnv(env.ZCODE_LIGONG_MAX_COST_USD),
+      parseNumEnv("ZCODE_LIGONG_MAX_COST_USD", env.ZCODE_LIGONG_MAX_COST_USD),
       profile?.maxCostUsd,
       userConfig.maxCostUsd,
       DEFAULT_CONFIG.maxCostUsd
@@ -385,7 +433,7 @@ export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
     output: pick(cli.output, env.ZCODE_LIGONG_OUTPUT, profile?.output, userConfig.output, DEFAULT_CONFIG.output),
     timeoutSec: pick(
       cli.timeout,
-      parseNumEnv(env.ZCODE_LIGONG_TIMEOUT),
+      parseNumEnv("ZCODE_LIGONG_TIMEOUT", env.ZCODE_LIGONG_TIMEOUT),
       profile?.timeoutSec,
       userConfig.timeoutSec,
       DEFAULT_CONFIG.timeoutSec

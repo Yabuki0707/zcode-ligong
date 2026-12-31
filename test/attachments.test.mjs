@@ -175,34 +175,44 @@ test("prepareAttachments resolves valid files and enforces schema, existence, co
     manyFiles.push(p);
   }
   assert.throws(
-    () => prepareAttachments(manyFiles),
+    () => prepareAttachments(manyFiles, { baseDir: root }),
     (err) => err.code === "TOO_MANY_ATTACHMENTS"
   );
 
   const bigImg = path.join(root, "huge.png");
   createSparseFile(bigImg, MAX_IMAGE_BYTES + 1);
   assert.throws(
-    () => prepareAttachments([bigImg]),
+    () => prepareAttachments([bigImg], { baseDir: root }),
     (err) => err.code === "ATTACHMENT_TOO_LARGE"
   );
 
   const mediumDoc = path.join(root, "medium.pdf");
   createSparseFile(mediumDoc, MAX_IMAGE_BYTES + 1);
-  assert.equal(prepareAttachments([mediumDoc])[0].bytes, MAX_IMAGE_BYTES + 1);
+  assert.equal(prepareAttachments([mediumDoc], { baseDir: root })[0].bytes, MAX_IMAGE_BYTES + 1);
 
   const bigDoc = path.join(root, "huge.pdf");
   createSparseFile(bigDoc, MAX_FILE_BYTES + 1);
   assert.throws(
-    () => prepareAttachments([bigDoc]),
+    () => prepareAttachments([bigDoc], { baseDir: root }),
     (err) => err.code === "ATTACHMENT_TOO_LARGE"
   );
 
   const badExt = path.join(root, "script.exe");
   fs.writeFileSync(badExt, "mz");
   assert.throws(
-    () => prepareAttachments([badExt]),
+    () => prepareAttachments([badExt], { baseDir: root }),
     (err) => err.code === "UNSUPPORTED_ATTACHMENT_TYPE"
   );
+
+  const outsideDir = makeTempDir("zcl-att-out-");
+  t.after(() => fs.rmSync(outsideDir, { recursive: true, force: true }));
+  const outsideFile = path.join(outsideDir, "outside.txt");
+  fs.writeFileSync(outsideFile, "secret", "utf8");
+  assert.throws(
+    () => prepareAttachments([outsideFile], { baseDir: root }),
+    (err) => err.code === "ATTACHMENT_OUTSIDE_WORKSPACE"
+  );
+  assert.equal(prepareAttachments([outsideFile], { baseDir: root, allowOutsideBase: true })[0].ref, outsideFile);
 });
 
 test("ZCodeAppServerClient wires attachments, delivery, session/fork, and session/compact", async (t) => {
