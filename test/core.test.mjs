@@ -15,7 +15,7 @@ import {
   resolveEffectiveConfig,
   writeDefaultConfig,
 } from "../src/config.mjs";
-import { ENV_KEYS, getDefaultLigongDir, getDefaultMainZCodeDataDir } from "../src/constants.mjs";
+import { APP_VERSION, ENV_KEYS, getDefaultLigongDir, getDefaultMainZCodeDataDir } from "../src/constants.mjs";
 import { buildEngineEnv, detectStaleBaseUrl } from "../src/env.mjs";
 import { createOutputWriter, formatErrorHint } from "../src/format.mjs";
 import { acquireLock } from "../src/lock.mjs";
@@ -1140,7 +1140,7 @@ test("cli parseArgs and end-to-end subcommands", (t) => {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const sandbox = makeSandboxEnv(root, { ZCODE_BASE_URL: "https://zcode.z.ai" });
 
-  assert.equal(runCli(["--version"], sandbox.env).stdout.trim(), "0.1.0");
+  assert.equal(runCli(["--version"], sandbox.env).stdout.trim(), APP_VERSION);
   assert.match(runCli(["--help"], sandbox.env).stdout, /Usage:/);
   assert.equal(runCli(["-p", "hi", "--output", "xml"], sandbox.env).status, 1);
   assert.equal(runCli(["-p", "hi", "--reasoning", "ultra"], sandbox.env).status, 1);

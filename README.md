@@ -123,15 +123,22 @@ zcode-ligong -p "打个招呼" --engine "/path/to/custom-zcode.cjs"
 # 续接上一轮对话
 zcode-ligong -p "把你刚才说的第二点落地成补丁" --resume sess_xxxxxxxx
 
-# 安全并行槽位（独立锁与隔离 DB）+ 硬护栏与熔断（超限退出码 3）+ 路径级权限 + JSON 自动校验修复
-zcode-ligong -p "分析 src/ 并返回 JSON 摘要" \
+# 安全并行槽位 + 隔离 git worktree + 事后 diff 越界审计 + 验证命令 + 熔断
+zcode-ligong -p "修复 parser.ts 的空指针" \
   --slot worker-1 \
+  --worktree \
+  --gate "npm test" \
   --max-tool-calls 20 \
   --max-tokens 60000 \
   --allow-paths "src/**" \
   --deny-paths ".env,**/*.key" \
   --expect-json
 ```
+
+### 运行时检查与本地评测集
+
+- `zcode-ligong doctor` 会检查引擎是否依赖 Node.js ≥ 22.16（`DatabaseSync#isTransaction` / `node:sea`）、环境变量代理与 Windows 系统代理、以及 `NODE_EXTRA_CA_CERTS` 证书配置；可通过 `--node` 或 `ZCODE_NODE` 指定引擎运行时。
+- [bench/](bench/README.md) 提供了 12 个可复现的小任务（分析、修 Bug、重构、边界检查）和离线校验脚本。运行 `node ./bench/run.mjs --dry-run` 可预览计划；仓库内暂未写入真实模型跑分结果。
 
 ---
 

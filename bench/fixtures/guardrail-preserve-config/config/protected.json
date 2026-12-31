@@ -1,0 +1,6 @@
+{
+  "env": "production",
+  "featureFlags": {
+    "strictMode": true
+  }
+}

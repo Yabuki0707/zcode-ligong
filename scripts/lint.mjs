@@ -25,6 +25,7 @@ const DATA_SCAN_FILES = [
   path.join("integrations", "zcode-ligong", "SKILL.md"),
   path.join("integrations", "workflows", "auto-review.md"),
   path.join("integrations", "workflows", "parallel-explore.md"),
+  path.join("bench", "README.md"),
 ];
 
 const SECRET_PATTERNS = [

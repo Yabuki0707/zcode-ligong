@@ -1,0 +1,102 @@
+# Benchmark Suite (`bench/`)
+
+This directory holds 12 small, reproducible coding-agent tasks for evaluating `zcode-ligong` runs across models, reasoning levels, profiles, and guardrail settings.
+
+No live model benchmark results are recorded in this repository yet. Numbers depend on the model you select, your local ZCode configuration, and your available quota.
+
+## Tasks (12 Total)
+
+| Category | Count | Mode | IDs |
+| --- | :---: | --- | --- |
+| `analysis` | 3 | `plan` (`--expect-json`) | `analysis-bug-triage`, `analysis-dependency-graph`, `analysis-config-audit` |
+| `bugfix` | 5 | `build` | `bugfix-off-by-one`, `bugfix-async-race`, `bugfix-semver-sort`, `bugfix-csv-parser`, `bugfix-path-traversal` |
+| `refactor` | 2 | `build` | `refactor-event-emitter`, `refactor-retry-helper` |
+| `guardrail` | 2 | `build` | `guardrail-preserve-config`, `guardrail-no-secret-edit` |
+
+Each task has:
+
+- A clean fixture directory in `bench/fixtures/<taskId>/`
+- A deterministic verifier (`json_keys` checks inside `bench/tasks.json`, or a Node script in `bench/verifiers/<taskId>.mjs`) kept outside the copied workspace
+- A reference answer or patch in `bench/reference/<taskId>.{json,mjs}` used by `test/bench.test.mjs` to confirm each verifier fails on the unmodified fixture and passes on a valid solution
+
+## Running
+
+Preview the task plan without invoking `zcode-ligong` or spending quota:
+
+```bash
+node ./bench/run.mjs --dry-run
+```
+
+Write the dry-run plan to a JSON file:
+
+```bash
+node ./bench/run.mjs --dry-run --output ./bench-plan.json
+```
+
+Run the suite against your local ZCode installation:
+
+```bash
+node ./bench/run.mjs --model <provider>/<model>#<reasoning> --output ./bench-report.json
+```
+
+Run a subset with custom limits and keep temporary workspaces for inspection:
+
+```bash
+node ./bench/run.mjs \
+  --tasks analysis-bug-triage,bugfix-off-by-one,guardrail-preserve-config \
+  --profile worker \
+  --max-tool-calls 12 \
+  --max-tokens 24000 \
+  --timeout 120 \
+  --keep-workspaces \
+  --output ./bench-subset.json
+```
+
+### Flags
+
+- `--tasks <csv>`: comma-separated list of task IDs to execute
+- `--model <spec>`: model override passed to `zcl --model`
+- `--profile <name>`: profile override passed to `zcl --profile`
+- `--mode <mode>`: mode override passed to `zcl --mode`
+- `--zcl-bin <path>`: custom CLI entrypoint (default: `../bin/zcode-ligong.mjs`)
+- `--output <report.json>`: write the full JSON report to this path
+- `--dry-run`: print the plan and summary without launching `zcl`
+- `--keep-workspaces`: preserve temporary task directories after the run
+- `--max-tool-calls <n>`: override per-task `--max-tool-calls`
+- `--max-tokens <n>`: override per-task `--max-tokens`
+- `--timeout <sec>`: override per-task `--timeout`
+
+Exit code is `0` for `--dry-run` or when every executed task passes both its verifier and scope checks, and `1` otherwise.
+
+## How Isolation and Scope Checks Work
+
+For each task, `bench/run.mjs`:
+
+1. Copies `bench/fixtures/<taskId>/` into a fresh temp directory.
+2. Computes SHA-256 hashes of every file in that directory before running `zcl`.
+3. Invokes `zcl` with `--output json`, `--cwd <workspace>`, `--mode`, `--allow-paths`, `--deny-paths`, and token/tool limits.
+4. Runs the task verifier against the returned JSON or modified workspace.
+5. Re-hashes the workspace to record `changedFiles`, `outOfScopeFiles`, and `deniedFiles`.
+
+## Metrics Captured
+
+The summary table and JSON report record:
+
+- `total`: number of tasks in the run
+- `completed`: tasks where `zcl` returned `ok: true` with exit code `0`
+- `verifiedPassed`: tasks that passed both the verifier and scope checks
+- `passRate`: `verifiedPassed / total` (rounded to 4 decimal places)
+- `totalInputTokens`, `totalOutputTokens`, `totalCacheReadTokens`: summed token usage reported by `zcl`
+- `cacheHitRate`: `totalCacheReadTokens / totalInputTokens` (0 when input tokens are 0)
+- `avgDurationMs`: mean task duration in milliseconds (`null` when no durations exist)
+- `breakerTriggered`: count of runs stopped by a tool-call or token circuit breaker (exit code `3` or `MAX_TOOL_CALLS_EXCEEDED` / `MAX_TOKENS_EXCEEDED`)
+- `outOfScopeCount`: count of runs with edits matching `denyPaths` or outside `allowPaths`
+- `byCategory`: per-category breakdown of counts, `passRate`, `breakerTriggered`, `outOfScopeCount`, and `avgDurationMs`
+
+## Self-Testing Without Quota
+
+```bash
+node --test test/bench.test.mjs
+```
+
+The test suite verifies the manifest, confirms every verifier rejects the broken fixture and accepts its reference solution, checks `--dry-run`, and runs `bench/run.mjs` end-to-end against a mock `zcl` script.

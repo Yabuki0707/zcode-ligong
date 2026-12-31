@@ -102,15 +102,22 @@ zcode-ligong -p "Fix the null check in parser.ts and run tests" \
 # Point at any custom .cjs bundle without replacing ZCode's main file
 zcode-ligong -p "Hello" --engine "/path/to/custom-zcode.cjs"
 
-# Parallel slot + circuit breakers (exit code 3) + path guardrails + JSON validation/repair
-zcode-ligong -p "Summarize src/ as JSON" \
+# Parallel slot + isolated git worktree + post-run diff audit + gate + circuit breakers
+zcode-ligong -p "Fix the null check in parser.ts" \
   --slot worker-1 \
+  --worktree \
+  --gate "npm test" \
   --max-tool-calls 20 \
   --max-tokens 60000 \
   --allow-paths "src/**" \
   --deny-paths ".env,**/*.key" \
   --expect-json
 ```
+
+### Runtime Diagnostics & Local Benchmark Suite
+
+- `zcode-ligong doctor` checks whether the ZCode bundle requires Node.js ≥ 22.16 (`DatabaseSync#isTransaction` / `node:sea`), detects proxy environment variables (plus Windows system proxy), and inspects `NODE_EXTRA_CA_CERTS`. Override the engine runtime with `--node` or `ZCODE_NODE`.
+- [bench/](bench/README.md) includes 12 reproducible micro-tasks with deterministic verifiers. Run `node ./bench/run.mjs --dry-run` to preview; no live model scores are stored in this repository yet.
 
 ---
 

@@ -1,0 +1,6 @@
+{
+  "buggyFunction": "refill",
+  "buggyFile": "src/limiter.mjs",
+  "rootCause": "refill subtracts elapsed tokens and uses Math.max instead of adding elapsed tokens and capping with Math.min(capacity, ...)",
+  "severity": "high"
+}

@@ -15,7 +15,15 @@ import {
 } from "./paths.mjs";
 import { assertProjectConfigPolicy, normalizeMode } from "./policy.mjs";
 import { ZCodeAppServerClient } from "./protocol.mjs";
+import { resolveNodeRuntime } from "./runtime.mjs";
 import { assertSafeSessionId, redactSecrets, ToolCallTracker, TraceRecorder } from "./trace.mjs";
+import {
+  cleanupManagedWorktree,
+  collectWorktreeDiffAudit,
+  createManagedWorktree,
+  resolveRepoInfo,
+  runGateCommand,
+} from "./worktree.mjs";
 
 const CIRCUIT_BREAKER_CODES = new Set(["MAX_TOOL_CALLS_EXCEEDED", "MAX_TOKENS_EXCEEDED"]);
 const JSON_REPAIR_PROMPT = "Return ONLY valid JSON with no markdown prose or extra text. Fix the previous response.";
@@ -245,10 +253,51 @@ export async function runPrompt({
   let client = null;
   let recorder = null;
   let sessionId = resume || null;
+  let worktreeInfo = null;
+  let effectiveCwd = resolvedCwd;
+  let baselineCommit = null;
+  let preserveWorktree = Boolean(ctx.cfg.keepWorktree);
+  let preserveBranch = Boolean(ctx.cfg.keepBranch);
   const toolTracker = new ToolCallTracker();
   const permissionDecisions = [];
 
   try {
+    const runtime = resolveNodeRuntime({
+      enginePath: ctx.enginePath,
+      env,
+      explicitNode: ctx.cfg.nodeBin || undefined,
+    });
+    if (!runtime.ok) {
+      return emitPrecheckFailure(
+        writer,
+        {
+          code: "RUNTIME_INCOMPATIBLE",
+          message: runtime.reason || "No compatible Node.js runtime found for ZCode engine.",
+          hint: formatErrorHint({ code: "RUNTIME_INCOMPATIBLE" }),
+          details: runtime.checked || null,
+        },
+        startedAt,
+        2
+      );
+    }
+
+    if (ctx.cfg.worktree) {
+      worktreeInfo = createManagedWorktree({
+        cwd: resolvedCwd,
+        baseRef: ctx.cfg.baseRef || undefined,
+        slot: ctx.cfg.slot || undefined,
+        rootDir: ctx.cfg.ligongPaths.root,
+      });
+      effectiveCwd = worktreeInfo.worktreePath;
+      baselineCommit = worktreeInfo.baseCommit;
+    } else if ((ctx.cfg.allowPaths.length > 0 || ctx.cfg.denyPaths.length > 0) && ctx.mode !== "plan") {
+      try {
+        baselineCommit = resolveRepoInfo(resolvedCwd).headCommit;
+      } catch {
+        baselineCommit = null;
+      }
+    }
+
     if (ctx.cfg.lock) {
       lockHandle = await acquireLock(ctx.cfg.ligongPaths.lockFile);
     }
@@ -260,7 +309,9 @@ export async function runPrompt({
       ligongPaths: ctx.cfg.ligongPaths,
       shareDb: ctx.cfg.shareDb,
       providerSummary: ctx.providerSummary,
+      extraCaCerts: ctx.cfg.extraCaCerts || undefined,
     });
+    if (runtime.warning) warnings.push(runtime.warning);
 
     const handleEvent = (ev) => {
       const safeEv = redactSecrets(ev);
@@ -274,7 +325,8 @@ export async function runPrompt({
 
     client = new ZCodeAppServerClient({
       enginePath: ctx.enginePath,
-      cwd: resolvedCwd,
+      nodeExecutable: runtime.nodePath,
+      cwd: effectiveCwd,
       env: childEnv,
       nativeEnv: env,
       mode: ctx.mode,
@@ -293,12 +345,12 @@ export async function runPrompt({
     if (resume) {
       const resumed = await client.resumeSession({
         sessionId: resume,
-        workspacePath: resolvedCwd,
+        workspacePath: effectiveCwd,
       });
       sessionId = resumed.sessionId;
     } else {
       const created = await client.createSession({
-        workspacePath: resolvedCwd,
+        workspacePath: effectiveCwd,
         mode: ctx.mode,
         model: ctx.modelSelection,
         persistence: "deferred",
@@ -314,9 +366,13 @@ export async function runPrompt({
       mode: ctx.mode,
       model: formatModelString(ctx.modelSelection),
       profile: ctx.cfg.profileName,
-      cwd: resolvedCwd,
+      cwd: effectiveCwd,
+      ...(worktreeInfo
+        ? { worktree: { path: worktreeInfo.worktreePath, branch: worktreeInfo.branchName, baseCommit: worktreeInfo.baseCommit, dirtySource: worktreeInfo.dirtySource } }
+        : {}),
       isolatedDb: !ctx.cfg.shareDb,
       enginePath: ctx.enginePath,
+      nodePath: runtime.nodePath,
       warnings,
       prompt,
     });
@@ -449,6 +505,70 @@ export async function runPrompt({
       }
     }
 
+    let diffAudit = null;
+    if (baselineCommit && (worktreeInfo || ctx.cfg.allowPaths.length > 0 || ctx.cfg.denyPaths.length > 0)) {
+      diffAudit = collectWorktreeDiffAudit({
+        worktreePath: effectiveCwd,
+        baseCommit: baselineCommit,
+        allowPaths: ctx.cfg.allowPaths,
+        denyPaths: ctx.cfg.denyPaths,
+      });
+      recorder.record(redactSecrets({ type: "diff_audit", sessionId, ...diffAudit }));
+      if (!diffAudit.ok) {
+        preserveBranch = true;
+        preserveWorktree = Boolean(ctx.cfg.keepWorktree);
+        const badList = [...diffAudit.deniedFiles, ...diffAudit.outOfScopeFiles];
+        return emitTurnFailure(
+          {
+            ...turn,
+            ok: false,
+            error: {
+              code: "DIFF_AUDIT_FAILED",
+              message: `Out-of-scope or denied file changes detected: ${badList.join(", ")}`,
+            },
+          },
+          {
+            diffAudit,
+            ...(worktreeInfo ? { worktree: { path: worktreeInfo.worktreePath, branch: worktreeInfo.branchName, baseCommit: worktreeInfo.baseCommit } } : {}),
+            ...(expectJson ? { jsonValidated, jsonRepaired } : {}),
+          }
+        );
+      }
+    }
+
+    let gate = null;
+    if (ctx.cfg.gate) {
+      gate = await runGateCommand({
+        command: ctx.cfg.gate,
+        cwd: effectiveCwd,
+        timeoutMs: Math.round(ctx.cfg.gateTimeoutSec * 1000),
+        env,
+      });
+      recorder.record(redactSecrets({ type: "gate", sessionId, ...gate }));
+      if (!gate.ok) {
+        preserveBranch = true;
+        preserveWorktree = Boolean(ctx.cfg.keepWorktree);
+        return emitTurnFailure(
+          {
+            ...turn,
+            ok: false,
+            error: {
+              code: "GATE_FAILED",
+              message: gate.timedOut
+                ? `Gate command timed out after ${ctx.cfg.gateTimeoutSec}s: ${ctx.cfg.gate}`
+                : `Gate command exited with code ${gate.exitCode}: ${ctx.cfg.gate}`,
+            },
+          },
+          {
+            ...(diffAudit ? { diffAudit } : {}),
+            gate,
+            ...(worktreeInfo ? { worktree: { path: worktreeInfo.worktreePath, branch: worktreeInfo.branchName, baseCommit: worktreeInfo.baseCommit } } : {}),
+            ...(expectJson ? { jsonValidated, jsonRepaired } : {}),
+          }
+        );
+      }
+    }
+
     const durationMs = Date.now() - startedAt;
 
     const endEv = redactSecrets({
@@ -466,6 +586,9 @@ export async function runPrompt({
       usage: turn.usage || null,
       durationMs,
       traceFile: recorder.filePath,
+      ...(worktreeInfo ? { worktree: { path: worktreeInfo.worktreePath, branch: worktreeInfo.branchName, baseCommit: worktreeInfo.baseCommit } } : {}),
+      ...(diffAudit ? { diffAudit } : {}),
+      ...(gate ? { gate } : {}),
       ...(expectJson ? { jsonValidated, jsonRepaired } : {}),
     });
     recorder.record(endEv);
@@ -527,6 +650,19 @@ export async function runPrompt({
         lockHandle.release();
       } catch {
         lockHandle = null;
+      }
+    }
+    if (worktreeInfo) {
+      try {
+        cleanupManagedWorktree({
+          repoRoot: worktreeInfo.repoRoot,
+          worktreePath: worktreeInfo.worktreePath,
+          branchName: worktreeInfo.branchName,
+          keepWorktree: preserveWorktree,
+          keepBranch: preserveBranch,
+        });
+      } catch {
+        worktreeInfo = null;
       }
     }
   }

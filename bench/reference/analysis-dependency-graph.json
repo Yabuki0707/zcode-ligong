@@ -1,0 +1,6 @@
+{
+  "entryPoint": "src/index.mjs",
+  "moduleCount": 4,
+  "hasCycle": true,
+  "cycle": ["src/parser.mjs", "src/formatter.mjs"]
+}

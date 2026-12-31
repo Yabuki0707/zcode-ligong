@@ -15,6 +15,14 @@ export const DEFAULT_CONFIG = {
   maxToolCalls: null,
   maxTokens: null,
   expectJson: false,
+  worktree: false,
+  baseRef: null,
+  gate: null,
+  gateTimeoutSec: 120,
+  keepWorktree: false,
+  keepBranch: false,
+  nodeBin: null,
+  extraCaCerts: null,
   shareDb: false,
   lock: true,
   trustProjectConfig: false,
@@ -49,7 +57,16 @@ export const DEFAULT_CONFIG = {
   },
 };
 
-const BOOLEAN_FIELDS = ["shareDb", "lock", "trustProjectConfig", "nativeSearchEnhancementsEnabled", "expectJson"];
+const BOOLEAN_FIELDS = [
+  "shareDb",
+  "lock",
+  "trustProjectConfig",
+  "nativeSearchEnhancementsEnabled",
+  "expectJson",
+  "worktree",
+  "keepWorktree",
+  "keepBranch",
+];
 const ARRAY_FIELDS = ["allowTools", "denyTools", "allowPaths", "denyPaths", "denyCommandPatterns"];
 const POSITIVE_INT_FIELDS = ["maxToolCalls", "maxTokens"];
 const SAFE_SLOT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -94,6 +111,9 @@ function validateConfigObject(obj, sourceLabel) {
   }
   if (obj.timeoutSec !== undefined && (typeof obj.timeoutSec !== "number" || !Number.isFinite(obj.timeoutSec) || obj.timeoutSec <= 0)) {
     throw new Error(`Invalid positive number field "timeoutSec" in ${sourceLabel}.`);
+  }
+  if (obj.gateTimeoutSec !== undefined && (typeof obj.gateTimeoutSec !== "number" || !Number.isFinite(obj.gateTimeoutSec) || obj.gateTimeoutSec <= 0)) {
+    throw new Error(`Invalid positive number field "gateTimeoutSec" in ${sourceLabel}.`);
   }
   if (obj.denyCommandPatterns) {
     validateCommandPatterns(obj.denyCommandPatterns);
@@ -273,6 +293,44 @@ export function resolveEffectiveConfig({ cli = {}, env = process.env } = {}) {
       profile?.expectJson,
       userConfig.expectJson,
       DEFAULT_CONFIG.expectJson
+    ),
+    worktree: pick(
+      cli.worktree,
+      parseBoolEnv(env.ZCODE_LIGONG_WORKTREE),
+      profile?.worktree,
+      userConfig.worktree,
+      DEFAULT_CONFIG.worktree
+    ),
+    baseRef: pick(cli.baseRef, env.ZCODE_LIGONG_BASE_REF, profile?.baseRef, userConfig.baseRef, DEFAULT_CONFIG.baseRef),
+    gate: pick(cli.gate, env.ZCODE_LIGONG_GATE, profile?.gate, userConfig.gate, DEFAULT_CONFIG.gate),
+    gateTimeoutSec: pick(
+      cli.gateTimeout,
+      parseNumEnv(env.ZCODE_LIGONG_GATE_TIMEOUT),
+      profile?.gateTimeoutSec,
+      userConfig.gateTimeoutSec,
+      DEFAULT_CONFIG.gateTimeoutSec
+    ),
+    keepWorktree: pick(
+      cli.keepWorktree,
+      parseBoolEnv(env.ZCODE_LIGONG_KEEP_WORKTREE),
+      profile?.keepWorktree,
+      userConfig.keepWorktree,
+      DEFAULT_CONFIG.keepWorktree
+    ),
+    keepBranch: pick(
+      cli.keepBranch,
+      parseBoolEnv(env.ZCODE_LIGONG_KEEP_BRANCH),
+      profile?.keepBranch,
+      userConfig.keepBranch,
+      DEFAULT_CONFIG.keepBranch
+    ),
+    nodeBin: pick(cli.nodeBin, env.ZCODE_NODE, profile?.nodeBin, userConfig.nodeBin, DEFAULT_CONFIG.nodeBin),
+    extraCaCerts: pick(
+      cli.extraCaCerts,
+      env.NODE_EXTRA_CA_CERTS,
+      profile?.extraCaCerts,
+      userConfig.extraCaCerts,
+      DEFAULT_CONFIG.extraCaCerts
     ),
     engine: pick(cli.engine, env.ZCODE_LIGONG_ENGINE, profile?.engine, userConfig.engine, null),
     builtinConfig: pick(

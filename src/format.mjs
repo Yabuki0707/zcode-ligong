@@ -53,5 +53,14 @@ export function formatErrorHint(error) {
   if (error?.code === "INVALID_JSON_OUTPUT") {
     return "Model did not return valid JSON after automatic repair turn.";
   }
+  if (error?.code === "RUNTIME_INCOMPATIBLE") {
+    return "Install Node.js >= 22.16 (or Node 24) and set ZCODE_NODE or --node <path>.";
+  }
+  if (error?.code === "DIFF_AUDIT_FAILED") {
+    return "Changes touched denied or out-of-scope files. Review git status/diff in the reported worktree.";
+  }
+  if (error?.code === "GATE_FAILED") {
+    return "The post-run --gate command failed. Inspect gate.stdoutTail / gate.stderrTail.";
+  }
   return null;
 }

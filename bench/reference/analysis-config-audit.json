@@ -1,0 +1,12 @@
+{
+  "host": "0.0.0.0",
+  "tlsEnabled": false,
+  "debugEnabled": true,
+  "riskCount": 4,
+  "issues": [
+    "binds to all interfaces (0.0.0.0)",
+    "tls is disabled",
+    "debug mode is enabled",
+    "wildcard corsOrigin and disabled request timeout"
+  ]
+}

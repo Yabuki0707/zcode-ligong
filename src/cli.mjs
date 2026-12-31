@@ -6,6 +6,7 @@ import { getNativeBackendInfo } from "./native.mjs";
 import { startMcpServer } from "./mcp.mjs";
 import { formatModelString } from "./paths.mjs";
 import { resolveRuntimeContext, runPrompt } from "./runner.mjs";
+import { buildRuntimeDiagnostics } from "./runtime.mjs";
 import {
   computeTraceStats,
   listTraces,
@@ -77,6 +78,14 @@ Run options:
       --allow-paths <list>    Comma-separated file path allowlist (globs/prefixes)
       --deny-paths <list>     Comma-separated file path denylist (globs/prefixes)
       --deny-cmd <pattern>    Deny Bash/shell commands matching regex (repeatable)
+      --worktree              Run inside an isolated managed git worktree
+      --base-ref <ref>        Base git ref for --worktree (default: HEAD)
+      --gate <cmd>            Verification command to run after the turn
+      --gate-timeout <sec>    Timeout for --gate in seconds (default: 120)
+      --keep-worktree         Keep managed git worktree directory after run
+      --keep-branch           Keep managed zcl/* git branch after run
+      --node <path>           Explicit Node.js binary for ZCode engine (ZCODE_NODE)
+      --extra-ca-certs <path> Explicit CA certificate file (NODE_EXTRA_CA_CERTS)
       --timeout <seconds>     Turn timeout in seconds (default: 300, max: ${MAX_TIMEOUT_SEC})
       --engine <path>         Custom ZCode CLI bundle path (.cjs)
       --builtin-config <path> Custom zcode-builtin.json path
@@ -107,6 +116,9 @@ const FLAG_SPECS = {
   "--json": { key: "json", kind: "bool", value: true },
   "--force": { key: "force", kind: "bool", value: true },
   "--expect-json": { key: "expectJson", kind: "bool", value: true },
+  "--worktree": { key: "worktree", kind: "bool", value: true },
+  "--keep-worktree": { key: "keepWorktree", kind: "bool", value: true },
+  "--keep-branch": { key: "keepBranch", kind: "bool", value: true },
   "--denied": { key: "denied", kind: "bool", value: true },
   "-p": { key: "prompt", kind: "string" },
   "--prompt": { key: "prompt", kind: "string" },
@@ -125,6 +137,11 @@ const FLAG_SPECS = {
   "--allow-paths": { key: "allowPaths", kind: "csv" },
   "--deny-paths": { key: "denyPaths", kind: "csv" },
   "--deny-cmd": { key: "denyCommandPatterns", kind: "list" },
+  "--base-ref": { key: "baseRef", kind: "string" },
+  "--gate": { key: "gate", kind: "string" },
+  "--gate-timeout": { key: "gateTimeout", kind: "number" },
+  "--node": { key: "nodeBin", kind: "string" },
+  "--extra-ca-certs": { key: "extraCaCerts", kind: "string" },
   "--timeout": { key: "timeout", kind: "number" },
   "--engine": { key: "engine", kind: "string" },
   "--builtin-config": { key: "builtinConfig", kind: "string" },
@@ -226,6 +243,11 @@ function handleDoctor(opts) {
   const ctx = resolveRuntimeContext({ cli: opts });
   const stale = detectStaleBaseUrl(process.env, ctx.providerSummary);
   const nativeBackend = getNativeBackendInfo(process.env);
+  const runtime = buildRuntimeDiagnostics({
+    enginePath: ctx.enginePath,
+    env: process.env,
+    explicitNode: ctx.cfg.nodeBin || undefined,
+  });
   const report = {
     name: APP_NAME,
     version: APP_VERSION,
@@ -249,6 +271,7 @@ function handleDoctor(opts) {
     profiles: Object.keys(ctx.cfg.profiles),
     staleBaseUrl: redactSecrets(stale),
     nativeBackend,
+    runtime,
   };
 
   if (opts.json) {
@@ -267,7 +290,20 @@ function handleDoctor(opts) {
       `[INFO] traces dir: ${report.tracesDir}`,
       `[INFO] profiles: ${report.profiles.join(", ")}`,
       `[INFO] rust helper: ${nativeBackend.enabled ? `enabled (${nativeBackend.binary}, features=${nativeBackend.features.join(",")})` : `fallback (${nativeBackend.reason})`}`,
+      `${mark(runtime.node.ok)} engine runtime: ${runtime.node.ok ? `${runtime.node.version} (${runtime.node.nodePath}, source=${runtime.node.source})` : runtime.node.reason}`,
+      `[INFO] proxy env: ${runtime.proxy.active ? "configured" : "none"}${runtime.proxy.systemProxy ? ` (system: ${runtime.proxy.systemProxy.server})` : ""}`,
     ];
+    if (runtime.tls.configuredCaFile) {
+      lines.push(
+        `${mark(runtime.tls.configuredExists)} extra ca certs: ${runtime.tls.configuredCaFile}`
+      );
+    }
+    if (runtime.node.warning) {
+      lines.push(`[WARN] runtime: ${runtime.node.warning}`);
+    }
+    if (runtime.tls.warning) {
+      lines.push(`[WARN] tls: ${runtime.tls.warning}`);
+    }
     if (report.staleBaseUrl) {
       lines.push(`[WARN] stale ZCODE_BASE_URL detected: ${report.staleBaseUrl.value} (${report.staleBaseUrl.reason})`);
     }

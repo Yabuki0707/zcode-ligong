@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ENV_KEYS } from "./constants.mjs";
+import { extractProxyEnv } from "./runtime.mjs";
 
 const OFFICIAL_ZCODE_HOSTS = new Set([
   "zcode.z.ai",
@@ -42,6 +43,7 @@ export function buildEngineEnv({
   ligongPaths,
   shareDb = false,
   providerSummary = null,
+  extraCaCerts = null,
 }) {
   const env = { ...baseEnv };
   const warnings = [];
@@ -49,6 +51,26 @@ export function buildEngineEnv({
   for (const key of Object.keys(env)) {
     if (key.startsWith("ZCODE_") && key !== ENV_KEYS.BASE_URL) {
       delete env[key];
+    }
+  }
+
+  const proxyEnv = extractProxyEnv(baseEnv);
+  for (const [key, value] of Object.entries(proxyEnv)) {
+    env[key] = value;
+  }
+
+  if (typeof extraCaCerts === "string" && extraCaCerts.trim()) {
+    const caPath = path.resolve(extraCaCerts.trim());
+    let existsAsFile = false;
+    try {
+      existsAsFile = fs.statSync(caPath).isFile();
+    } catch {
+      existsAsFile = false;
+    }
+    if (existsAsFile) {
+      env.NODE_EXTRA_CA_CERTS = caPath;
+    } else {
+      warnings.push(`Ignored missing extra CA certificate file: ${caPath}.`);
     }
   }
 
