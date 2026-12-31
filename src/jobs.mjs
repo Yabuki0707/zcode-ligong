@@ -2,11 +2,15 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { isPidAlive, terminatePidTreeSync } from "./shared/process.mjs";
+import { getProcessStartTime, isPidAlive, terminatePidTreeSync } from "./shared/process.mjs";
+import { redactSecrets } from "./shared/redact.mjs";
 import { createCodedError } from "./shared/values.mjs";
 
 const SAFE_JOB_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const DEFAULT_TAIL_BYTES = 16384;
+const MAX_TAIL_BYTES = 16 * 1024 * 1024;
+const MAX_JOB_META_BYTES = 1024 * 1024;
+const MAX_WAIT_TIMEOUT_MS = 2147483000;
 const MAX_JOB_ID_ATTEMPTS = 16;
 
 export { isPidAlive };
@@ -56,7 +60,7 @@ function atomicWriteJson(filePath, data) {
       try {
         fs.unlinkSync(tmpFile);
       } catch {
-        return;
+        created = false;
       }
     }
   }
@@ -77,6 +81,20 @@ function openUniqueLogFile(jobsDir) {
   throw createCodedError("JOB_ID_COLLISION", "Failed to allocate a unique job ID.");
 }
 
+function assertJobsDirSafe(jobsDir) {
+  let dirStat;
+  try {
+    dirStat = fs.lstatSync(jobsDir);
+  } catch (err) {
+    if (err?.code === "ENOENT") return false;
+    throw err;
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw createCodedError("INVALID_JOBS_DIR", `Jobs directory is not a regular directory: ${jobsDir}`);
+  }
+  return true;
+}
+
 function readJobRecordSafe(filePath, expectedJobId = null) {
   let stat;
   try {
@@ -84,7 +102,7 @@ function readJobRecordSafe(filePath, expectedJobId = null) {
   } catch {
     return null;
   }
-  if (stat.isSymbolicLink() || !stat.isFile()) return null;
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_JOB_META_BYTES) return null;
 
   let parsed;
   try {
@@ -170,16 +188,18 @@ export function startDetachedJob({
   const safeMeta =
     meta && typeof meta === "object" && !Array.isArray(meta) ? { ...meta } : {};
 
+  const pidStartTime = getProcessStartTime(child.pid);
   const record = {
     jobId,
     pid: child.pid,
+    ...(pidStartTime ? { pidStartTime } : {}),
     status: "running",
     slot: slot ?? null,
     cwd,
-    args: args.map((item) => String(item)),
+    args: args.map((item) => redactSecrets(String(item))),
     startedAt: new Date().toISOString(),
     logFile,
-    meta: safeMeta,
+    meta: redactSecrets(safeMeta),
   };
 
   atomicWriteJson(metaFile, record);
@@ -188,13 +208,7 @@ export function startDetachedJob({
 
 export function listJobs(rootDir) {
   const jobsDir = getJobsDir(rootDir);
-  let dirStat;
-  try {
-    dirStat = fs.lstatSync(jobsDir);
-  } catch {
-    return [];
-  }
-  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return [];
+  if (!assertJobsDirSafe(jobsDir)) return [];
 
   let entries;
   try {
@@ -234,7 +248,11 @@ export function listJobs(rootDir) {
 
 export function getJobStatus(rootDir, jobId) {
   assertSafeJobId(jobId);
-  const metaFile = path.join(getJobsDir(rootDir), `${jobId}.json`);
+  const jobsDir = getJobsDir(rootDir);
+  if (!assertJobsDirSafe(jobsDir)) {
+    throw createCodedError("JOB_NOT_FOUND", `Job "${jobId}" was not found.`);
+  }
+  const metaFile = path.join(jobsDir, `${jobId}.json`);
   const record = readJobRecordSafe(metaFile, jobId);
   if (!record) {
     throw createCodedError("JOB_NOT_FOUND", `Job "${jobId}" was not found.`);
@@ -244,11 +262,14 @@ export function getJobStatus(rootDir, jobId) {
 
 export function readJobLogs(rootDir, jobId, { tailBytes = DEFAULT_TAIL_BYTES } = {}) {
   assertSafeJobId(jobId);
-  const maxBytes =
+  const jobsDir = getJobsDir(rootDir);
+  if (!assertJobsDirSafe(jobsDir)) return "";
+  const rawMax =
     Number.isFinite(tailBytes) && tailBytes >= 0 ? Math.floor(tailBytes) : DEFAULT_TAIL_BYTES;
+  const maxBytes = Math.min(rawMax, MAX_TAIL_BYTES);
   if (maxBytes === 0) return "";
 
-  const logFile = path.join(getJobsDir(rootDir), `${jobId}.log`);
+  const logFile = path.join(jobsDir, `${jobId}.log`);
   let stat;
   try {
     stat = fs.lstatSync(logFile);
@@ -264,6 +285,9 @@ export function readJobLogs(rootDir, jobId, { tailBytes = DEFAULT_TAIL_BYTES } =
   const fd = fs.openSync(logFile, openFlags);
   try {
     const fileStat = fs.fstatSync(fd);
+    if (!fileStat.isFile() || fileStat.ino !== stat.ino || fileStat.dev !== stat.dev) {
+      throw createCodedError("INVALID_JOB_FILE", `Log file for job "${jobId}" changed during open.`);
+    }
     const size = fileStat.size;
     if (size <= 0) return "";
     const readLen = Math.min(size, maxBytes);
@@ -275,21 +299,107 @@ export function readJobLogs(rootDir, jobId, { tailBytes = DEFAULT_TAIL_BYTES } =
       if (bytesRead <= 0) break;
       offset += bytesRead;
     }
-    return buffer.subarray(0, offset).toString("utf8");
+    return redactSecrets(buffer.subarray(0, offset).toString("utf8"));
   } finally {
     fs.closeSync(fd);
   }
 }
 
+export async function waitForJob(
+  rootDir,
+  jobId,
+  { timeoutMs = 300000, pollMs = 250 } = {}
+) {
+  assertSafeJobId(jobId);
+  const clampedTimeout =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.min(Math.floor(timeoutMs), MAX_WAIT_TIMEOUT_MS)
+      : 300000;
+  const clampedPoll =
+    Number.isFinite(pollMs) && pollMs >= 10 ? Math.min(Math.floor(pollMs), 60000) : 250;
+  const deadline = Date.now() + clampedTimeout;
+
+  while (true) {
+    const job = getJobStatus(rootDir, jobId);
+    if (job.status !== "running") {
+      return { ...job, timedOut: false };
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return { ...job, timedOut: true };
+    }
+    const delay = Math.min(clampedPoll, remaining);
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+}
+
+export function cleanJobs(rootDir, { olderThanMs = 0, dryRun = false } = {}) {
+  const jobsDir = getJobsDir(rootDir);
+  if (!assertJobsDirSafe(jobsDir)) {
+    return { removed: [], skippedRunning: [], keptRecent: [], dryRun: Boolean(dryRun) };
+  }
+  const hasCutoff = Number.isFinite(olderThanMs) && olderThanMs > 0;
+  const cutoff = hasCutoff ? Date.now() - olderThanMs : Number.POSITIVE_INFINITY;
+  const items = listJobs(rootDir);
+  const removed = [];
+  const skippedRunning = [];
+  const keptRecent = [];
+
+  for (const job of items) {
+    if (job.status === "running") {
+      skippedRunning.push(job.jobId);
+      continue;
+    }
+    const refTs = Date.parse(job.finishedAt || job.cancelledAt || job.startedAt || "");
+    if (hasCutoff && (!Number.isFinite(refTs) || refTs > cutoff)) {
+      keptRecent.push(job.jobId);
+      continue;
+    }
+    if (!dryRun) {
+      for (const ext of [".json", ".log"]) {
+        const candidate = path.join(jobsDir, `${job.jobId}${ext}`);
+        try {
+          const stat = fs.lstatSync(candidate);
+          if (!stat.isSymbolicLink() && stat.isFile()) {
+            fs.unlinkSync(candidate);
+          }
+        } catch (err) {
+          if (err?.code !== "ENOENT") throw err;
+        }
+      }
+    }
+    removed.push(job.jobId);
+  }
+
+  return { removed, skippedRunning, keptRecent, dryRun: Boolean(dryRun) };
+}
+
 export function cancelJob(rootDir, jobId) {
   assertSafeJobId(jobId);
-  const metaFile = path.join(getJobsDir(rootDir), `${jobId}.json`);
+  const jobsDir = getJobsDir(rootDir);
+  if (!assertJobsDirSafe(jobsDir)) {
+    throw createCodedError("JOB_NOT_FOUND", `Job "${jobId}" was not found.`);
+  }
+  const metaFile = path.join(jobsDir, `${jobId}.json`);
   const record = readJobRecordSafe(metaFile, jobId);
   if (!record) {
     throw createCodedError("JOB_NOT_FOUND", `Job "${jobId}" was not found.`);
   }
+  if (record.status !== "running") {
+    return record;
+  }
 
   if (isPidAlive(record.pid)) {
+    const currentStart = record.pidStartTime ? getProcessStartTime(record.pid) : null;
+    if (record.pidStartTime && currentStart && currentStart !== record.pidStartTime) {
+      const exited = {
+        ...record,
+        status: "exited",
+        finishedAt: record.finishedAt || new Date().toISOString(),
+      };
+      atomicWriteJson(metaFile, exited);
+      return exited;
+    }
     terminatePidTreeSync(record.pid);
   }
 
@@ -320,7 +430,7 @@ export class SessionQueue {
     const prev = this._tails.get(key) || Promise.resolve();
     const run = prev.then(() => taskFn());
 
-    let tail;
+    const holder = { tail: null };
     const finish = () => {
       const remaining = (this._pending.get(key) || 1) - 1;
       if (remaining <= 0) {
@@ -328,7 +438,7 @@ export class SessionQueue {
       } else {
         this._pending.set(key, remaining);
       }
-      if (this._tails.get(key) === tail) {
+      if (this._tails.get(key) === holder.tail) {
         this._tails.delete(key);
       }
     };
@@ -344,8 +454,8 @@ export class SessionQueue {
       }
     );
 
-    tail = settled.catch(() => {});
-    this._tails.set(key, tail);
+    holder.tail = settled.catch(() => {});
+    this._tails.set(key, holder.tail);
     return settled;
   }
 

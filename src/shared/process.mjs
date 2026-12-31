@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
 
 export function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -7,6 +8,52 @@ export function isPidAlive(pid) {
     return true;
   } catch (err) {
     return err?.code === "EPERM";
+  }
+}
+
+export function getProcessStartTime(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeIdx = stat.lastIndexOf(")");
+      if (closeIdx === -1) return null;
+      const fields = stat.slice(closeIdx + 2).trim().split(/\s+/);
+      const ticks = fields[19];
+      return ticks && /^\d+$/.test(ticks) ? `linux:${ticks}` : null;
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === "win32") {
+    try {
+      const res = spawnSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`,
+        ],
+        { encoding: "utf8", windowsHide: true, timeout: 4000 }
+      );
+      if (res.status !== 0) return null;
+      const ticks = String(res.stdout || "").trim();
+      return /^\d+$/.test(ticks) ? `win32:${ticks}` : null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const res = spawnSync("ps", ["-p", String(pid), "-o", "lstart="], {
+      encoding: "utf8",
+      timeout: 3000,
+    });
+    if (res.status !== 0) return null;
+    const text = String(res.stdout || "").trim();
+    return text ? `posix:${text}` : null;
+  } catch {
+    return null;
   }
 }
 
