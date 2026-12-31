@@ -1,26 +1,26 @@
 import path from "node:path";
 import { prepareAttachments } from "./attachments.mjs";
-import { resolveEffectiveConfig } from "./config.mjs";
 import { estimateRunCost, loadPricingTable } from "./cost.mjs";
-import { buildEngineEnv } from "./env.mjs";
 import { createOutputWriter, formatErrorHint } from "./format.mjs";
-import { acquireLock } from "./lock.mjs";
+import { formatModelString } from "./paths.mjs";
+import { assertProjectConfigPolicy } from "./policy.mjs";
 import {
-  formatModelString,
-  parseModelString,
-  readMainDefaultModelSelection,
-  readSanitizedProviderSummary,
-  resolveBuiltinConfigPath,
-  resolveEnginePath,
-  resolveMainZCodeFiles,
-} from "./paths.mjs";
-import { assertProjectConfigPolicy, normalizeMode } from "./policy.mjs";
-import { ZCodeAppServerClient } from "./protocol.mjs";
-import { resolveNodeRuntime } from "./runtime.mjs";
+  assertEnginePrerequisites,
+  openManagedEngineClient,
+  resolveRuntimeContext,
+  validateEngineFiles,
+} from "./runner-bootstrap.mjs";
+import {
+  cancelBackgroundTaskCommand,
+  compactSessionCommand,
+  forkSessionCommand,
+  getEngineSessionUsageCommand,
+  listEngineSessionsCommand,
+} from "./runner-sessions.mjs";
+import { loadJsonSchemaFile, validateJsonSchema } from "./shared/json-schema.mjs";
 import { redactSecrets } from "./shared/redact.mjs";
 import { extractUsageTotalTokens, mergeUsage } from "./shared/usage.mjs";
-import { isExistingFile } from "./shared/values.mjs";
-import { assertSafeSessionId, ToolCallTracker, TraceRecorder } from "./trace.mjs";
+import { assertSafeSessionId, resolveLatestSessionId, ToolCallTracker, TraceRecorder } from "./trace.mjs";
 import {
   cleanupManagedWorktree,
   collectWorktreeDiffAudit,
@@ -29,8 +29,99 @@ import {
   runGateCommand,
 } from "./worktree.mjs";
 
+export {
+  cancelBackgroundTaskCommand,
+  compactSessionCommand,
+  forkSessionCommand,
+  getEngineSessionUsageCommand,
+  listEngineSessionsCommand,
+  resolveRuntimeContext,
+};
+
 const CIRCUIT_BREAKER_CODES = new Set(["MAX_TOOL_CALLS_EXCEEDED", "MAX_TOKENS_EXCEEDED", "MAX_COST_EXCEEDED"]);
 const JSON_REPAIR_PROMPT = "Return ONLY valid JSON with no markdown prose or extra text. Fix the previous response.";
+const TRANSIENT_ERROR_CODES = new Set([
+  "TURN_TIMEOUT",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "RATE_LIMIT",
+  "RATE_LIMITED",
+  "SERVICE_UNAVAILABLE",
+  "OVERLOADED",
+]);
+const NON_RETRYABLE_CODES = new Set([
+  "TURN_CANCELLED",
+  "INVALID_JSON_OUTPUT",
+  "DIFF_AUDIT_FAILED",
+  "GATE_FAILED",
+  "CONFIG_ERROR",
+  "ENGINE_NOT_FOUND",
+  "BUILTIN_CONFIG_NOT_FOUND",
+  "RUNTIME_INCOMPATIBLE",
+  "PROJECT_CONFIG_REFUSED",
+  "NO_SESSION_TO_RESUME",
+  "SCHEMA_NOT_FOUND",
+  "INVALID_JSON_SCHEMA",
+  "WORKTREE_CREATE_FAILED",
+  "LOCK_TIMEOUT",
+  "ENGINE_EXIT",
+]);
+const TRANSIENT_MESSAGE_RE =
+  /\b(?:HTTP\s+(?:429|502|503|504)|rate[\s_-]?limit|too many requests|overloaded|econnreset|etimedout|socket hang up)\b/i;
+
+function isTransientError(result, mode, { resumed = false } = {}) {
+  if (!result || result.ok) return false;
+  const code = String(result.error?.code || "").toUpperCase();
+  if (CIRCUIT_BREAKER_CODES.has(code) || NON_RETRYABLE_CODES.has(code)) return false;
+  const hasToolActivity = Array.isArray(result.toolCalls) && result.toolCalls.length > 0;
+  if ((mode !== "plan" || resumed) && hasToolActivity) return false;
+  if (TRANSIENT_ERROR_CODES.has(code)) return true;
+  if (resumed && code === "TURN_TIMEOUT") return false;
+  const msg = String(result.error?.message || "");
+  return TRANSIENT_MESSAGE_RE.test(msg);
+}
+
+function sleepAbortable(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+function validateJsonAgainstOptionalSchema(text, jsonSchema) {
+  const syntax = validateJsonOutput(text);
+  if (!syntax.valid || jsonSchema === null || jsonSchema === undefined) {
+    return syntax;
+  }
+  const schemaRes = validateJsonSchema(syntax.value, jsonSchema);
+  if (!schemaRes.valid) {
+    return {
+      valid: false,
+      error: `JSON schema validation failed: ${schemaRes.errors.join("; ")}`,
+    };
+  }
+  return syntax;
+}
 
 export function validateJsonOutput(text) {
   const raw = typeof text === "string" ? text.trim() : "";
@@ -66,46 +157,6 @@ function emitPrecheckFailure(writer, error, startedAt, exitCode) {
   return { exitCode, result };
 }
 
-export function resolveRuntimeContext({ cli = {}, env = process.env } = {}) {
-  const cfg = resolveEffectiveConfig({ cli, env });
-  const mode = normalizeMode(cfg.mode);
-  const enginePath = resolveEnginePath({ engine: cfg.engine, env });
-  const builtinConfigPath = resolveBuiltinConfigPath({
-    builtinConfig: cfg.builtinConfig,
-    enginePath,
-    env,
-  });
-  const mainFiles = resolveMainZCodeFiles(env);
-  const providerSummary = readSanitizedProviderSummary(mainFiles.personalProviderConfig);
-
-  let modelSelection = null;
-  if (cfg.model) {
-    modelSelection = parseModelString(cfg.model, cfg.reasoningLevel || undefined);
-  } else {
-    const mainSel = readMainDefaultModelSelection(mainFiles.settingFile);
-    const fallbackSel = mainSel || providerSummary.defaultModelSelection || null;
-    if (fallbackSel) {
-      modelSelection = {
-        providerId: fallbackSel.providerId,
-        modelId: fallbackSel.modelId,
-        ...(cfg.reasoningLevel || fallbackSel.options?.reasoningLevel
-          ? { options: { reasoningLevel: cfg.reasoningLevel || fallbackSel.options.reasoningLevel } }
-          : {}),
-      };
-    }
-  }
-
-  return {
-    cfg,
-    mode,
-    enginePath,
-    builtinConfigPath,
-    mainFiles,
-    providerSummary,
-    modelSelection,
-  };
-}
-
 export function buildPromptWithHint(prompt, systemHint) {
   if (!systemHint) return prompt;
   return `${systemHint}\n\n---\n\n${prompt}`;
@@ -121,9 +172,30 @@ function prepareRunContext({ cli, env, resolvedCwd, resume, stream, startedAt })
   let ctx;
   let attachments = [];
   let pricingTable = {};
+  let jsonSchema = null;
+  let resolvedResume = resume || null;
   try {
     ctx = resolveRuntimeContext({ cli, env });
-    if (resume) assertSafeSessionId(resume);
+    if (!resolvedResume && cli.resumeLast) {
+      const latest = resolveLatestSessionId(ctx.cfg.ligongPaths.tracesDir, {
+        slot: ctx.cfg.slot || null,
+        cwd: resolvedCwd,
+      });
+      if (!latest) {
+        const err = new Error(
+          ctx.cfg.slot
+            ? `No previous session found in traces for slot "${ctx.cfg.slot}" in "${resolvedCwd}".`
+            : `No previous session found in traces to resume in "${resolvedCwd}".`
+        );
+        err.code = "NO_SESSION_TO_RESUME";
+        throw err;
+      }
+      resolvedResume = latest;
+    }
+    if (resolvedResume) assertSafeSessionId(resolvedResume);
+    if (ctx.cfg.jsonSchema) {
+      jsonSchema = loadJsonSchemaFile(ctx.cfg.jsonSchema, { baseDir: resolvedCwd });
+    }
     if (Array.isArray(cli.attach) && cli.attach.length > 0) {
       attachments = prepareAttachments(cli.attach, { baseDir: resolvedCwd });
     }
@@ -149,37 +221,10 @@ function prepareRunContext({ cli, env, resolvedCwd, resume, stream, startedAt })
     stream,
   });
 
-  if (!isExistingFile(ctx.enginePath)) {
+  const fileErr = validateEngineFiles(ctx);
+  if (fileErr) {
     return {
-      failure: emitPrecheckFailure(
-        writer,
-        {
-          code: "ENGINE_NOT_FOUND",
-          message: ctx.enginePath
-            ? `ZCode engine file not found at: ${ctx.enginePath}`
-            : "Could not locate ZCode engine (zcode.cjs).",
-          hint: "Install ZCode or pass --engine <path-to-zcode.cjs> / set ZCODE_LIGONG_ENGINE.",
-        },
-        startedAt,
-        2
-      ),
-    };
-  }
-
-  if (!isExistingFile(ctx.builtinConfigPath)) {
-    return {
-      failure: emitPrecheckFailure(
-        writer,
-        {
-          code: "BUILTIN_CONFIG_NOT_FOUND",
-          message: ctx.builtinConfigPath
-            ? `Built-in provider config file not found at: ${ctx.builtinConfigPath}`
-            : "Could not locate zcode-builtin.json.",
-          hint: "Pass --builtin-config <path-to-zcode-builtin.json> or run `zcode-ligong doctor`.",
-        },
-        startedAt,
-        2
-      ),
+      failure: emitPrecheckFailure(writer, fileErr, startedAt, 2),
     };
   }
 
@@ -204,7 +249,7 @@ function prepareRunContext({ cli, env, resolvedCwd, resume, stream, startedAt })
     };
   }
 
-  return { ctx, writer, attachments, pricingTable };
+  return { ctx, writer, attachments, pricingTable, jsonSchema, resolvedResume };
 }
 
 function resolveBaselineCommit(ctx, resolvedCwd) {
@@ -323,12 +368,14 @@ async function executeTurnWithJsonRepair({
   prompt,
   ctx,
   attachments,
+  jsonSchema,
   deadline,
   recorder,
   toolTracker,
   signal,
 }) {
-  const expectJson = Boolean(ctx.cfg.expectJson);
+  const hasSchema = jsonSchema !== null && jsonSchema !== undefined;
+  const expectJson = Boolean(ctx.cfg.expectJson || hasSchema);
   let jsonValidated = false;
   let jsonRepaired = false;
 
@@ -349,7 +396,7 @@ async function executeTurnWithJsonRepair({
   }
 
   jsonValidated = true;
-  let check = validateJsonOutput(turn.response);
+  let check = validateJsonAgainstOptionalSchema(turn.response, jsonSchema);
   if (check.valid) {
     return { turn, expectJson, jsonValidated, jsonRepaired };
   }
@@ -384,9 +431,13 @@ async function executeTurnWithJsonRepair({
     })
   );
 
+  const repairContent = hasSchema
+    ? `${JSON_REPAIR_PROMPT}\nValidation errors: ${redactSecrets(check.error)}`
+    : JSON_REPAIR_PROMPT;
+
   const repairTurn = await client.sendTurn({
     sessionId,
-    content: JSON_REPAIR_PROMPT,
+    content: repairContent,
     modelSelection: turn.modelSelection || ctx.modelSelection,
     timeoutMs: remainingMs,
     maxToolCalls: remToolCalls,
@@ -405,7 +456,7 @@ async function executeTurnWithJsonRepair({
     return { turn, expectJson, jsonValidated, jsonRepaired };
   }
 
-  check = validateJsonOutput(turn.response);
+  check = validateJsonAgainstOptionalSchema(turn.response, jsonSchema);
   if (!check.valid) {
     turn = {
       ...turn,
@@ -565,23 +616,20 @@ async function cleanupRunResources({ recorder, client, sessionId, lockHandle, wo
   }
 }
 
-export async function runPrompt({
+async function runSingleAttempt({
   prompt,
-  cwd = process.cwd(),
-  resume = null,
-  cli = {},
-  env = process.env,
-  stream = process.stdout,
-  signal = undefined,
+  resolvedCwd,
+  resume,
+  ctx,
+  writer,
+  attachments,
+  pricingTable,
+  jsonSchema,
+  env,
+  signal,
+  startedAt,
+  deferFinal = false,
 }) {
-  const startedAt = Date.now();
-  const resolvedCwd = path.resolve(cwd);
-  const prepared = prepareRunContext({ cli, env, resolvedCwd, resume, stream, startedAt });
-  if (prepared.failure) {
-    return prepared.failure;
-  }
-
-  const { ctx, writer, attachments, pricingTable } = prepared;
   let lockHandle = null;
   let client = null;
   let recorder = null;
@@ -591,45 +639,34 @@ export async function runPrompt({
   let preserveBranch = Boolean(ctx.cfg.keepBranch);
   const toolTracker = new ToolCallTracker();
   const permissionDecisions = [];
+  const attemptWriter = deferFinal
+    ? { onEvent: (ev) => writer.onEvent(ev), writeFinal: () => {} }
+    : writer;
 
   try {
-    const runtime = resolveNodeRuntime({
-      enginePath: ctx.enginePath,
-      env,
-      explicitNode: ctx.cfg.nodeBin || undefined,
-    });
-    if (!runtime.ok) {
-      return emitPrecheckFailure(
-        writer,
-        {
-          code: "RUNTIME_INCOMPATIBLE",
-          message: runtime.reason || "No compatible Node.js runtime found for ZCode engine.",
-          hint: formatErrorHint({ code: "RUNTIME_INCOMPATIBLE" }),
-          details: runtime.checked || null,
-        },
-        startedAt,
-        2
-      );
+    let runtime;
+    try {
+      runtime = assertEnginePrerequisites({ ctx, resolvedCwd, env });
+    } catch (err) {
+      if (err?.code === "RUNTIME_INCOMPATIBLE") {
+        return emitPrecheckFailure(
+          attemptWriter,
+          {
+            code: err.code,
+            message: err.message,
+            hint: formatErrorHint({ code: err.code }),
+            details: err.details || null,
+          },
+          startedAt,
+          2
+        );
+      }
+      throw err;
     }
 
     const workspace = resolveBaselineCommit(ctx, resolvedCwd);
     worktreeInfo = workspace.worktreeInfo;
     const { effectiveCwd, baselineCommit } = workspace;
-
-    if (ctx.cfg.lock) {
-      lockHandle = await acquireLock(ctx.cfg.ligongPaths.lockFile);
-    }
-
-    const { env: childEnv, warnings } = buildEngineEnv({
-      baseEnv: env,
-      builtinConfigPath: ctx.builtinConfigPath,
-      mainFiles: ctx.mainFiles,
-      ligongPaths: ctx.cfg.ligongPaths,
-      shareDb: ctx.cfg.shareDb,
-      providerSummary: ctx.providerSummary,
-      extraCaCerts: ctx.cfg.extraCaCerts || undefined,
-    });
-    if (runtime.warning) warnings.push(runtime.warning);
 
     const handleEvent = (ev) => {
       const safeEv = redactSecrets(ev);
@@ -638,27 +675,20 @@ export async function runPrompt({
         permissionDecisions.push(safeEv);
       }
       recorder?.record(safeEv);
-      writer.onEvent(safeEv);
+      attemptWriter.onEvent(safeEv);
     };
 
-    client = new ZCodeAppServerClient({
-      enginePath: ctx.enginePath,
-      nodeExecutable: runtime.nodePath,
+    const opened = await openManagedEngineClient({
+      ctx,
+      runtime,
       cwd: effectiveCwd,
-      env: childEnv,
-      nativeEnv: env,
-      mode: ctx.mode,
-      allowTools: ctx.cfg.allowTools,
-      denyTools: ctx.cfg.denyTools,
-      allowPaths: ctx.cfg.allowPaths,
-      denyPaths: ctx.cfg.denyPaths,
-      denyCommandPatterns: ctx.cfg.denyCommandPatterns,
-      nativeSearchEnhancementsEnabled: ctx.cfg.nativeSearchEnhancementsEnabled,
+      env,
+      withPolicy: true,
       onEvent: handleEvent,
     });
-
-    client.start();
-    await client.waitForStorageReady();
+    client = opened.client;
+    lockHandle = opened.lockHandle;
+    const warnings = opened.warnings;
 
     if (resume) {
       const resumed = await client.resumeSession({ sessionId: resume, workspacePath: effectiveCwd });
@@ -690,13 +720,13 @@ export async function runPrompt({
       prompt,
     });
     recorder.record(sessionEvent);
-    writer.onEvent(sessionEvent);
+    attemptWriter.onEvent(sessionEvent);
 
     await client.subscribe(sessionId);
 
     const emitter = createTurnEmitter({
       ctx,
-      writer,
+      writer: attemptWriter,
       recorder,
       toolTracker,
       permissionDecisions,
@@ -704,13 +734,14 @@ export async function runPrompt({
       getSessionId: () => sessionId,
     });
 
-    const deadline = startedAt + ctx.cfg.timeoutSec * 1000;
+    const deadline = Date.now() + ctx.cfg.timeoutSec * 1000;
     const executed = await executeTurnWithJsonRepair({
       client,
       sessionId,
       prompt,
       ctx,
       attachments,
+      jsonSchema,
       deadline,
       recorder,
       toolTracker,
@@ -769,17 +800,18 @@ export async function runPrompt({
       traceFile: recorder?.filePath || null,
     };
     recorder?.record(errorEv);
-    writer.onEvent(errorEv);
+    attemptWriter.onEvent(errorEv);
     const result = {
       ok: false,
       sessionId,
       slot: ctx.cfg.slot || null,
       isolatedDb: !ctx.cfg.shareDb,
+      toolCalls: toolTracker.list,
       durationMs,
       traceFile: recorder?.filePath || null,
       error,
     };
-    writer.writeFinal(result);
+    attemptWriter.writeFinal(result);
     return { exitCode: 1, result };
   } finally {
     await cleanupRunResources({
@@ -792,4 +824,82 @@ export async function runPrompt({
       preserveBranch,
     });
   }
+}
+
+export async function runPrompt({
+  prompt,
+  cwd = process.cwd(),
+  resume = null,
+  cli = {},
+  env = process.env,
+  stream = process.stdout,
+  signal = undefined,
+}) {
+  const startedAt = Date.now();
+  const resolvedCwd = path.resolve(cwd);
+  const prepared = prepareRunContext({ cli, env, resolvedCwd, resume, stream, startedAt });
+  if (prepared.failure) {
+    return prepared.failure;
+  }
+
+  const { ctx, writer, attachments, pricingTable, jsonSchema, resolvedResume } = prepared;
+  const maxRetries = Number.isInteger(ctx.cfg.retries) && ctx.cfg.retries > 0 ? ctx.cfg.retries : 0;
+  let lastOutcome = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    if (signal?.aborted) {
+      return (
+        lastOutcome ||
+        emitPrecheckFailure(
+          writer,
+          { code: "TURN_CANCELLED", message: "Turn cancelled before retry." },
+          startedAt,
+          1
+        )
+      );
+    }
+    if (attempt > 0) {
+      const backoffMs = Math.min(30000, 500 * 2 ** (attempt - 1));
+      writer.onEvent({
+        type: "retry",
+        attempt,
+        maxRetries,
+        delayMs: backoffMs,
+        previousCode: lastOutcome?.result?.error?.code || null,
+      });
+      await sleepAbortable(backoffMs, signal);
+      if (signal?.aborted) break;
+    }
+
+    lastOutcome = await runSingleAttempt({
+      prompt,
+      resolvedCwd,
+      resume: resolvedResume,
+      ctx,
+      writer,
+      attachments,
+      pricingTable,
+      jsonSchema,
+      env,
+      signal,
+      startedAt,
+      deferFinal: maxRetries > 0 && ctx.cfg.output === "json",
+    });
+
+    const shouldRetry =
+      !lastOutcome.result?.ok &&
+      attempt < maxRetries &&
+      isTransientError(lastOutcome.result, ctx.mode, { resumed: Boolean(resolvedResume) });
+    if (!shouldRetry) {
+      if (maxRetries > 0 && ctx.cfg.output === "json" && lastOutcome.result) {
+        writer.writeFinal(lastOutcome.result);
+      }
+      return lastOutcome;
+    }
+  }
+
+  if (maxRetries > 0 && ctx.cfg.output === "json" && lastOutcome?.result) {
+    writer.writeFinal(lastOutcome.result);
+  }
+  return lastOutcome;
 }

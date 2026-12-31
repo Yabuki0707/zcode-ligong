@@ -1,8 +1,8 @@
 import os from "node:os";
 import path from "node:path";
+import { APP_NAME, APP_VERSION } from "./cli-help.mjs";
 
-export const APP_NAME = "zcode-ligong";
-export const APP_VERSION = "1.0.1";
+export { APP_NAME, APP_VERSION };
 
 export const VALID_MODES = ["plan", "build", "edit", "guarded", "yolo"];
 export const VALID_OUTPUTS = ["text", "json", "jsonl"];

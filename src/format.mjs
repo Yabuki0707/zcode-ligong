@@ -68,5 +68,23 @@ export function formatErrorHint(error) {
   if (error?.code === "UNSUPPORTED_ATTACHMENT_TYPE") {
     return "Supported attachment types: .png, .jpg, .jpeg, .webp, .gif, .pdf, .txt, .md, .json, .csv, .log.";
   }
+  if (error?.code === "NO_SESSION_TO_RESUME") {
+    return "Run a normal prompt first or pass an explicit --resume <sessionId>.";
+  }
+  if (error?.code === "SCHEMA_NOT_FOUND" || error?.code === "INVALID_JSON_SCHEMA") {
+    return "Verify the --json-schema file path and ensure it contains a valid JSON Schema object or boolean.";
+  }
+  if (error?.code === "DIRTY_WORKING_TREE") {
+    return "Commit or stash local changes before running `worktree apply`.";
+  }
+  if (error?.code === "INVALID_MANAGED_BRANCH") {
+    return "Managed worktree commands only operate on branches prefixed with `zcl/`.";
+  }
+  if (error?.code === "BRANCH_NOT_FOUND") {
+    return "Check available managed branches with `git branch --list 'zcl/*'`.";
+  }
+  if (error?.code === "MERGE_FAILED") {
+    return "Resolve the merge conflict manually with `git merge <branch>` or inspect `worktree diff <branch>`.";
+  }
   return null;
 }
