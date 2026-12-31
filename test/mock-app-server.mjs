@@ -204,7 +204,7 @@ async function runTurn(session, params) {
         type: "model.streaming",
         payload: {
           kind: "text",
-          delta: `user_input_cancelled=${Boolean(result?.cancelled)} reason=${result?.reason || ""}`,
+          delta: `user_input_action=${result?.action || ""} has_cancelled=${Object.hasOwn(result || {}, "cancelled")} reason=${result?.reason || ""}`,
         },
       },
     });

@@ -396,7 +396,6 @@ export class ZCodeAppServerClient {
         id: msg.id,
         result: {
           decision: decision.allow ? "allow" : "deny",
-          approved: decision.allow,
           reason: decision.reason,
         },
       });
@@ -406,7 +405,7 @@ export class ZCodeAppServerClient {
     if (method === "interaction/requestUserInput") {
       this._send({
         id: msg.id,
-        result: { cancelled: true, reason: "Non-interactive headless mode" },
+        result: { action: "cancel", reason: "Non-interactive headless mode" },
       });
       return;
     }
@@ -421,8 +420,6 @@ export class ZCodeAppServerClient {
       this._send({
         id: msg.id,
         result: {
-          cancelled: true,
-          approved: false,
           decision: "deny",
           reason: "Unhandled interaction in headless mode",
         },
@@ -613,6 +610,48 @@ export class ZCodeAppServerClient {
       }
       this.turnState = null;
     }
+  }
+
+  async listSessions({ workspacePath, limit = 50, sessionIds } = {}) {
+    const params = {};
+    if (workspacePath) {
+      params.workspace = { workspacePath, workspaceKey: workspacePath };
+    }
+    if (Number.isInteger(limit) && limit > 0) {
+      params.limit = limit;
+    }
+    if (Array.isArray(sessionIds) && sessionIds.length > 0) {
+      params.sessionIds = sessionIds;
+    }
+    const res = await this.call("session/list", params);
+    const value = res?.value ?? res;
+    if (Array.isArray(value)) return value;
+    return Array.isArray(value?.sessions) ? value.sessions : [];
+  }
+
+  async getSessionUsage({ sessionId } = {}) {
+    if (!sessionId) {
+      const err = new Error("sessionId is required for getSessionUsage");
+      err.code = "INVALID_SESSION_ID";
+      throw err;
+    }
+    const res = await this.call("session/usage", { sessionId });
+    return res?.value ?? res;
+  }
+
+  async cancelBackgroundTask({ sessionId, taskId } = {}) {
+    if (!sessionId) {
+      const err = new Error("sessionId is required for cancelBackgroundTask");
+      err.code = "INVALID_SESSION_ID";
+      throw err;
+    }
+    if (!taskId) {
+      const err = new Error("taskId is required for cancelBackgroundTask");
+      err.code = "INVALID_TASK_ID";
+      throw err;
+    }
+    const res = await this.call("session/cancelBackgroundTask", { sessionId, taskId });
+    return res?.value ?? res;
   }
 
   async forkSession({ sessionId, target = { kind: "latestCheckpoint" }, expectedRevision } = {}) {

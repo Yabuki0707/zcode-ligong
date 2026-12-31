@@ -123,7 +123,10 @@ async function handleTurn(sessionId, params) {
     logEvent({ type: "perm_decision", toolName: m[1], filePath: m[2], decision });
     emit(sessionId, "model.streaming", {
       kind: "text",
-      delta: JSON.stringify({ allow: decision.approved, reason: decision.reason }),
+      delta: JSON.stringify({
+        allow: decision.decision === "allow" && !Object.hasOwn(decision, "approved"),
+        reason: decision.reason,
+      }),
     });
     emit(sessionId, "turn.completed", { resultType: "success", usage: { inputTokens: 5, outputTokens: 5 }, duration: 5 });
     return;

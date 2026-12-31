@@ -380,10 +380,20 @@ test("config load, write, paths, precedence, profiles, and list merging", (t) =>
   assert.equal(fromEnv.trustProjectConfig, false);
   assert.equal(fromEnv.output, "jsonl");
 
+  assert.throws(
+    () =>
+      resolveEffectiveConfig({
+        env: {
+          ZCODE_LIGONG_HOME: root,
+          ZCODE_LIGONG_TIMEOUT: "-5",
+        },
+      }),
+    /ZCODE_LIGONG_TIMEOUT/
+  );
+
   const invalidEnv = resolveEffectiveConfig({
     env: {
       ZCODE_LIGONG_HOME: root,
-      ZCODE_LIGONG_TIMEOUT: "-5",
       ZCODE_LIGONG_SHARE_DB: "maybe",
       ZCODE_LIGONG_LOCK: "notabool",
     },
@@ -851,7 +861,7 @@ test("protocol client handles normal turn, resume, permission, user input, fail,
       timeoutMs: 5000,
     });
     assert.equal(userInput.ok, true);
-    assert.match(userInput.response, /user_input_cancelled=true/);
+    assert.match(userInput.response, /user_input_action=cancel has_cancelled=false/);
 
     const resumed = await client.resumeSession({ sessionId: "existing-99", workspacePath: root });
     assert.equal(resumed.sessionId, "existing-99");
