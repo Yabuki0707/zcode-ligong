@@ -53,7 +53,18 @@ If ZCode is already installed and signed in on your machine, delegating tasks to
 | Process-level concurrency lock | ❌ | ❌ | **✅** |
 | Runtime npm dependencies | — | — | **0** |
 
-**Measured overhead and speed**: Benchmarked locally against raw `zcode.cjs` (`0.18.4`), `openclaw/acpx` (3,596★), `william0wang/zcode-acp` (128★), `tizerluo/zcode-open-bridge` (21★), and `AkiGarage/ZCode-supervisor` (5★): ~**211 ms** CLI cold start (vs. ~2.25 s raw engine), ~**201 ms / 49.9 MB** ACP handshake, zero runtime dependencies. See **[docs/benchmarks.md](docs/benchmarks.md)** for full numbers, memory usage, and Rust trace thresholds.
+### Measured Overhead & Speed
+
+| Project | Prod Runtime Deps | CLI Cold Start (`--help`) | ACP Handshake / Memory |
+| --- | :---: | :---: | :---: |
+| **`zcode-ligong`** | **0** | **211 ms** | **201 ms / 49.9 MB** |
+| `openclaw/acpx` (3,596★) | 76 pkgs / 36.7 MB | 830 ms | — (client only) |
+| `william0wang/zcode-acp` (128★) | 16 pkgs / 10.9 MB | 197 ms\* | 1,043 ms / 190.8 MB |
+| `zcode.cjs` (engine `0.18.4`) | 0 | 2,252 ms | — |
+
+<sub>\* `zcode-acp --help` exits early; starting the ACP server loads its full dependency graph.</sub>
+
+Full results (including Python peers, Windows compatibility, and the Rust trace threshold) are in **[docs/benchmarks.md](docs/benchmarks.md)**.
 
 ---
 

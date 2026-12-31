@@ -53,7 +53,18 @@
 | 並列制御ロック（レート制限対策） | ❌ | ❌ | **✅** |
 | ランタイム npm 依存 | — | — | **0 個** |
 
-**オーバーヘッドと速度の実測**：`zcode.cjs`（`0.18.4`）、`openclaw/acpx`（3,596★）、`william0wang/zcode-acp`（128★）、`tizerluo/zcode-open-bridge`（21★）、`AkiGarage/ZCode-supervisor`（5★）とのローカル比較で、CLI 起動は約 **211 ms**（素のエンジンは約 2.25 s）、ACP 初期化は約 **201 ms / 49.9 MB**、ランタイム依存は 0 個です。詳細な数値・メモリ使用量・Rust 切替しきい値は **[docs/benchmarks.md](docs/benchmarks.md)** を参照してください。
+### オーバーヘッドと速度の実測
+
+| プロジェクト | 本番依存 | CLI 起動 (`--help`) | ACP 初期化 / メモリ |
+| --- | :---: | :---: | :---: |
+| **`zcode-ligong`** | **0** | **211 ms** | **201 ms / 49.9 MB** |
+| `openclaw/acpx` (3,596★) | 76 パッケージ / 36.7 MB | 830 ms | —（クライアント専用） |
+| `william0wang/zcode-acp` (128★) | 16 パッケージ / 10.9 MB | 197 ms\* | 1,043 ms / 190.8 MB |
+| `zcode.cjs`（本体 `0.18.4`） | 0 | 2,252 ms | — |
+
+<sub>\* `zcode-acp --help` は早期終了パスです。ACP サーバー起動時は全依存を読み込みます。</sub>
+
+詳細（Python 実装との比較、Windows 互換性、Rust 切替しきい値）は **[docs/benchmarks.md](docs/benchmarks.md)** を参照してください。
 
 ---
 

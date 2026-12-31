@@ -53,7 +53,18 @@
 | 并发文件锁防限流 | ❌ | ❌ | **✅** |
 | 运行时第三方依赖 | — | — | **0 个** |
 
-**开销与速度实测**：本机对比原生 `zcode.cjs`（`0.18.4`）、高星 `openclaw/acpx`（3,596★）、`william0wang/zcode-acp`（128★）、`tizerluo/zcode-open-bridge`（21★）和 `AkiGarage/ZCode-supervisor`（5★）：`zcode-ligong` 冷启动约 **211 ms**（原生引擎约 2.25 s）、ACP 握手约 **201 ms / 49.9 MB**、零运行时依赖。完整数据、内存与大轨迹 Rust 加速阈值见 **[docs/benchmarks.md](docs/benchmarks.md)**。
+### 开销与速度实测
+
+| 项目 | 运行时生产依赖 | CLI 冷启动 (`--help`) | ACP 握手 / 内存 |
+| --- | :---: | :---: | :---: |
+| **`zcode-ligong`** | **0** | **211 ms** | **201 ms / 49.9 MB** |
+| `openclaw/acpx` (3,596★) | 76 包 / 36.7 MB | 830 ms | —（仅客户端） |
+| `william0wang/zcode-acp` (128★) | 16 包 / 10.9 MB | 197 ms\* | 1,043 ms / 190.8 MB |
+| `zcode.cjs`（原生引擎 `0.18.4`） | 0 | 2,252 ms | — |
+
+<sub>\* `zcode-acp --help` 仅输出帮助文本；启动 ACP 服务时会加载完整依赖。</sub>
+
+完整数据（含 Python 同类项目、Windows 兼容性与大轨迹 Rust 分流阈值）见 **[docs/benchmarks.md](docs/benchmarks.md)**。
 
 ---
 

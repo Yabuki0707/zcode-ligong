@@ -53,7 +53,18 @@ Si ya tienes ZCode instalado y con sesión iniciada en tu equipo, delegarle tare
 | Bloqueo de concurrencia por archivo | ❌ | ❌ | **✅** |
 | Dependencias npm en runtime | — | — | **0** |
 
-**Sobrecarga y velocidad medidas**: Comparado localmente frente a `zcode.cjs` (`0.18.4`), `openclaw/acpx` (3.596★), `william0wang/zcode-acp` (128★), `tizerluo/zcode-open-bridge` (21★) y `AkiGarage/ZCode-supervisor` (5★): arranque CLI de ~**211 ms** (frente a ~2,25 s del motor nativo), handshake ACP de ~**201 ms / 49,9 MB** y cero dependencias en runtime. Consulta **[docs/benchmarks.md](docs/benchmarks.md)** para ver las tablas completas, memoria y umbrales de Rust.
+### Sobrecarga y velocidad medidas
+
+| Proyecto | Dependencias de prod. | Arranque CLI (`--help`) | Handshake ACP / Memoria |
+| --- | :---: | :---: | :---: |
+| **`zcode-ligong`** | **0** | **211 ms** | **201 ms / 49.9 MB** |
+| `openclaw/acpx` (3,596★) | 76 paq. / 36.7 MB | 830 ms | — (solo cliente) |
+| `william0wang/zcode-acp` (128★) | 16 paq. / 10.9 MB | 197 ms\* | 1,043 ms / 190.8 MB |
+| `zcode.cjs` (motor `0.18.4`) | 0 | 2,252 ms | — |
+
+<sub>\* `zcode-acp --help` sale rápido; iniciar el servidor ACP carga todas sus dependencias.</sub>
+
+Resultados completos (incluidos proyectos Python, compatibilidad en Windows y el umbral de Rust) en **[docs/benchmarks.md](docs/benchmarks.md)**.
 
 ---
 
